@@ -1732,9 +1732,8 @@ function startDockAutoHide() {
 // 100+px（见 dockmodel.dockHeadroom），整块矩形又都压在桌面上。透明不等于穿透——Chromium
 // 只按窗口矩形派发鼠标，于是矩形里的桌面图标既点不到、也框不进选择框（用户报的就是这个）。
 //
-// 做法：整窗默认穿透（setIgnoreMouseEvents(true, { forward: true })），只有指针真的压在某个
-// 条目上才把鼠标接回来。命中测试放在页面里做（它知道图标此刻被放大到多大），结果经
-// dock:interactive 推回来；主进程只负责开合。
+// Windows 用页面上报的可见区域设置原生窗口形状。系统直接分发点击，即使远程触控没有先移动
+// 鼠标，图标也能收到第一次按下。页面没画好或原生形状不可用时，仍走整窗穿透和悬停命中。
 //
 // forward 那一项不能省：穿透之后窗口收不到任何鼠标消息，页面也就永远不知道指针已经挪到
 // 图标上了——forward 让 Chromium 继续把 mousemove 送进页面，命中测试才有的可测。
@@ -1785,6 +1784,32 @@ function dockRowBounds(bounds) {
     width: bounds.width,
     height: Math.max(0, bounds.y + bounds.height - top)
   };
+}
+
+function setDockNativeShape(win, rects, dropBounds = null, force = false) {
+  if (win.__dockShapeFailed) return false;
+  const dropTop = dropBounds ? dockRowBounds(dropBounds).y - dropBounds.y : null;
+  const drop = dropBounds && {
+    x: 0, y: Math.max(0, dropTop), width: dropBounds.width,
+    height: dropBounds.height - Math.max(0, dropTop)
+  };
+  const dropKey = drop && `${drop.y}:${drop.width}:${drop.height}`;
+  const previous = win.__dockNativeShape;
+  if (!force && previous?.rects === rects && previous.dropKey === dropKey) return true;
+  const shape = drop && drop.height > 0 ? [...rects, drop] : rects;
+  // Electron 把空数组解释为取消裁剪。页面暂时没有可见内容时，用窗外区域表示空形状。
+  try {
+    win.setShape(shape.length ? shape : [{ x: -1, y: -1, width: 1, height: 1 }]);
+    win.__dockNativeShape = { rects, dropKey };
+    return true;
+  } catch (error) {
+    win.__dockShapeFailed = true;
+    win.__dockNativeShape = null;
+    try { win.setShape([]); } catch (_) { /* 不支持原生形状 */ }
+    dockLog(`native shape unavailable: ${error.message}`);
+    setDockClickThrough(true);
+    return false;
+  }
 }
 
 // 按住左键 + 光标在 Dock 图标行里 = 多半正把文件往 Dock 上拖。这一拍窗口必须是"活的"，
@@ -1842,6 +1867,8 @@ function tickDockClickThrough() {
   const now = Date.now();
   const point = screen.getCursorScreenPoint();
   const bounds = dockWindow.getBounds();
+  const nativeShape = dockWindow.__dockNativeShape;
+  if (nativeShape) setDockClickThrough(!dockRevealed);
   const near = dockmodel.pointNearBounds(point, bounds, DOCK_DRAG_WATCH_PAD);
   const inside = dockmodel.pointNearBounds(point, bounds, 0);
   dockPointerMoving = Boolean(
@@ -1868,7 +1895,8 @@ function tickDockClickThrough() {
   dockPointerNear = near;
 
   if (!dockCanInteract()) {
-    setDockClickThrough(true);
+    if (nativeShape) setDockNativeShape(dockWindow, nativeShape.rects);
+    else setDockClickThrough(true);
     sendDockPointer(null);
     dockPointerInside = false;
     dockDragArmed = false;
@@ -1877,14 +1905,16 @@ function tickDockClickThrough() {
 
   // 拖拽优先：这一刻窗口要能接落点，哪怕光标正压在空白处
   if (dockDragHeld()) {
-    setDockClickThrough(false);
+    if (nativeShape) setDockNativeShape(dockWindow, nativeShape.rects, bounds);
+    else setDockClickThrough(false);
     return;
   }
+  if (nativeShape) setDockNativeShape(dockWindow, nativeShape.rects);
 
   // 光标压根不在窗口里：直接回到穿透。页面这时收不到 mouseleave 的场合（窗口被滑走、
   // 页面刚重载、forward 不通）就靠这一条兜底，顺手让页面把放大联动也收掉。
   if (!inside) {
-    setDockClickThrough(true);
+    if (!nativeShape) setDockClickThrough(true);
     if (dockPointerInside) sendDockPointer(null);
     dockPointerInside = false;
     return;
@@ -2049,10 +2079,21 @@ function createDockWindow() {
   // Win11 会沿窗口外沿描一圈 DWM 边框（透明窗口照样描，thickFrame:false 管不到它）。
   // 趁窗口还没 show 先把属性关掉，真机截图里那圈"透明边框"就是它，见 windowFrame.js。
   windowFrame.clearBorder(win, dockLog);
+  win.webContents.on('did-start-loading', () => {
+    if (dockWindow !== win || !win.__dockNativeShape) return;
+    setDockClickThrough(true);
+    win.setShape([]);
+    win.__dockNativeShape = null;
+  });
   prepareDockStartup(win, ipcMain, () => {
-    // 默认整窗穿透：Dock 的空白处（尤其是顶上那条放大余量）不该吃掉桌面上的点击。
-    // 指针压到条目上时页面会把鼠标要回来，见「Dock 鼠标穿透」那节。
-    if (dockWindow === win) setDockClickThrough(true);
+    // 只有首帧已经建立原生区域时，才让窗口直接接收点击。
+    if (dockWindow === win) {
+      if (win.__dockNativeShape && !focusActive && !dockManuallyHidden && dockRevealed) {
+        setDockClickThrough(false);
+      } else {
+        setDockClickThrough(true);
+      }
+    }
     if (!focusActive && !dockManuallyHidden) showDockWindow(win);
     // 常驻模式的「桌面层下沉」已停用（见 applyDockLayerMode 里的说明：
     // 外部 SetWindowPos 走链会让 Electron 的置顶/窗口树账本失同步，peek 两个 bug 的总根源）
@@ -3745,11 +3786,32 @@ async function basketPreviewFor(basket) {
   return payload;
 }
 
-  // Dock 页面的命中测试结果：指针压在条目上 → 把鼠标接回来；在空白处 → 整窗穿透。
+  ipcMain.on('dock:shape', (event, rects) => {
+    const win = dockWindow;
+    if (process.platform !== 'win32' || !win || win.isDestroyed() ||
+        event.sender !== win.webContents || typeof win.setShape !== 'function') return;
+    if (!Array.isArray(rects) || rects.length > 4096) return;
+    const { width, height } = win.getContentBounds();
+    // 页面和原生窗口的 resize 不一定同一拍，接收时按当前客户区再裁一次。
+    const clipped = [];
+    for (const rect of rects) {
+      if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isSafeInteger) ||
+          rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0) return;
+      const w = Math.min(rect.width, width - rect.x);
+      const h = Math.min(rect.height, height - rect.y);
+      if (w > 0 && h > 0) clipped.push({ x: rect.x, y: rect.y, width: w, height: h });
+    }
+    const dropBounds = win.__dockNativeShape?.dropKey ? win.getBounds() : null;
+    if (setDockNativeShape(win, clipped, dropBounds)) {
+      setDockClickThrough(focusActive || dockManuallyHidden || !dockRevealed);
+    }
+  });
+
+  // 原生形状不可用时，页面的悬停结果决定整窗是否穿透。
   // 只认 Dock 那一页（别的窗口也能发同名通道，但没必要给它改 Dock 的行为）。
   ipcMain.on('dock:interactive', (event, { interactive } = {}) => {
     if (!dockWindow || dockWindow.isDestroyed()) return;
-    if (event.sender !== dockWindow.webContents) return;
+    if (event.sender !== dockWindow.webContents || dockWindow.__dockNativeShape) return;
     if (!dockCanInteract()) { setDockClickThrough(true); return; }
     // 拖拽期间窗口必须保持"活的"：这一刻把鼠标放走，落点就没了（见 dockDragHeld）
     if (dockDragHeld()) return;
@@ -4590,6 +4652,9 @@ if (!singleInstance) {
     // 也要处理」，只是事件没挂全）。三条共用一个处理函数，免得以后再漏。
     const onDisplaysChanged = () => {
       applyDockGeometry();
+      if (dockWindow?.__dockNativeShape) {
+        setDockNativeShape(dockWindow, dockWindow.__dockNativeShape.rects, null, true);
+      }
       // 常驻模式下 z 序位置也得重做：Dock 是靠 windowLayer 一步步下沉到桌面层的，
       // 换屏/拔插之后那个相对位置不再成立，不重做就会留在旧屏那一层。
       applyDockLayerMode();

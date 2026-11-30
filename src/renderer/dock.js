@@ -396,6 +396,35 @@ function layoutRect(el) {
   return rect;
 }
 
+let lastDockShape = '';
+
+function reportDockShape() {
+  if (!api.setDockShape) return;
+  const { innerWidth, innerHeight } = window;
+  const rects = [];
+  for (const el of document.querySelectorAll('.dock-item, .dock-caption:not(:empty), .dock-empty')) {
+    const box = el.getBoundingClientRect();
+    if (!box.width || !box.height) continue;
+    // 给图标投影和拖放高亮留边，宽出的标题独立上报。坐标与页面同为逻辑像素。
+    const item = el.classList.contains('dock-item');
+    const side = item ? 5 : 1;
+    const x = Math.max(0, Math.floor(box.left - side));
+    const y = Math.max(0, Math.floor(box.top - side));
+    const right = Math.min(innerWidth, Math.ceil(box.right + side));
+    const bottom = Math.min(innerHeight, Math.ceil(box.bottom + (item ? 8 : 1)));
+    if (right > x && bottom > y) rects.push({ x, y, width: right - x, height: bottom - y });
+  }
+  const key = JSON.stringify(rects);
+  if (key === lastDockShape) return;
+  lastDockShape = key;
+  api.setDockShape(rects);
+}
+
+function removeLeavingGhost(ghost) {
+  ghost.remove();
+  reportDockShape();
+}
+
 function render() {
   document.documentElement.style.setProperty('--icon', iconSize + 'px');
   // 空 Dock：一条都没有时显示一行拖拽提示（#4）。
@@ -420,7 +449,7 @@ function render() {
         continue;
       }
       requestAnimationFrame(() => ghost.classList.add('gone'));
-      setTimeout(() => ghost.remove(), 260);
+      setTimeout(() => removeLeavingGhost(ghost), 260);
     }
     dockEl.innerHTML = '';
     nodes = [];
@@ -428,6 +457,7 @@ function render() {
     hint.className = 'dock-empty';
     hint.textContent = '把文件或快捷方式拖到这里';
     dockEl.append(hint);
+    reportDockShape();
     return;
   }
 
@@ -481,7 +511,7 @@ function render() {
       continue;
     }
     requestAnimationFrame(() => ghost.classList.add('gone'));
-    setTimeout(() => ghost.remove(), 260);
+    setTimeout(() => removeLeavingGhost(ghost), 260);
   }
   ensureTick();
 }
@@ -533,6 +563,7 @@ function applyWeather(state) {
       node.caption.textContent = captionText(node.entry);
     }
   }
+  reportDockShape();
 }
 
 // 主题 / 减弱动画：主进程随 state 一起广播，这里同步 body 类名（#1 #7）
@@ -563,8 +594,8 @@ let pointer = null;        // { x, y } 相对 dock 容器；null = 鼠标不在�
 //
 // Dock 窗口比看得见的图标大得多：顶上那条"悬停放大余量"按当前档位就有 100+px，整块矩形
 // 又都压在桌面上。透明不等于穿透——窗口矩形里的桌面图标既点不到、也框不进选择框。
-// 所以主进程让窗口默认整窗穿透，只有指针真的压在条目上才把鼠标接回来；判定在这里做
-// （只有页面知道图标此刻被放大到多大），结果一变就报过去。
+// Windows 通过 reportDockShape 让系统直接命中图标。整窗穿透是原生形状不可用时的兜底，
+// 这时先判定指针是不是压在条目上，再报给主进程接回鼠标。
 // 穿透状态下页面收不到 click/mousedown，但 mousemove 还在（主进程开了 forward），
 // "指针挪到图标上"这一下能测到，接回鼠标之后点击就正常了。
 let pointerOverItem = null;   // 最近一次报给主进程的判定（null = 还没报过，主进程默认就是穿透）
@@ -628,6 +659,7 @@ dockEl.addEventListener('mouseleave', () => {
 });
 window.addEventListener('resize', () => {
   measureNodes();
+  reportDockShape();
 });
 
 document.addEventListener('dragstart', () => {
@@ -765,6 +797,7 @@ function tick() {
       `translate(${node.dx.toFixed(2)}px, ${(-lift + node.dy).toFixed(2)}px) scale(${scale.toFixed(3)})`;
     node.el.style.opacity = node.enter ? (1 - 0.8 * node.enter).toFixed(3) : '';
   }
+  reportDockShape();
   // 全部静止就停掉循环（mousemove 会调 ensureTick 唤醒，见上面的监听）。
   // 常驻 60fps 空转会把合成器一直占着，别的动画（弹窗、菜单）容易被挤得一顿一顿。
   if (busy) {
@@ -804,10 +837,12 @@ function flashCaption(node, text) {
   const cap = node.caption;
   cap.textContent = text;
   cap.classList.add('flash');
+  reportDockShape();
   clearTimeout(node.flashTimer);
   node.flashTimer = setTimeout(() => {
     cap.textContent = displayName(node.entry);
     cap.classList.remove('flash');
+    reportDockShape();
   }, 1200);
 }
 

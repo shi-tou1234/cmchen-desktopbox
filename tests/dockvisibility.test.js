@@ -182,6 +182,38 @@ test('遮挡检测不会被拖拽绕过，也会清空已有悬停并恢复鼠�
   assert.equal(c.dockPointerInside, false);
 });
 
+test('原生形状让 Dock 保持可点击，即使窗口探测拿不到远程光标', () => {
+  const c = interactionContext();
+  const clicks = [], probes = [], shapes = [];
+  const rects = [{ x: 20, y: 170, width: 48, height: 63 }];
+  const bounds = { x: 0, y: 0, width: 200, height: 240 };
+  Object.assign(c, {
+    DOCK_DRAG_WATCH_PAD: 200, DOCK_MOVE_EPSILON: 6, DOCK_DROP_PAD: 12,
+    dockPointerMoving: false, dockLastPoint: null, dockDragArmed: false,
+    dockWatchAt: Date.now(), dockPointerNear: false, dockPointerInside: false,
+    dockmodel: require('../src/main/dockmodel'), dockLog() {},
+    setDockClickThrough: value => clicks.push(value),
+    sendDockPointer: value => probes.push(value),
+    dockDragHeld: () => false
+  });
+  c.settings.dock_icon_size = 48;
+  c.settings.dock_magnify = 50;
+  c.dockWindow.getBounds = () => bounds;
+  c.dockWindow.setShape = shape => shapes.push(shape);
+  vm.runInContext(['setDockNativeShape', 'dockRowBounds', 'tickDockClickThrough'].map(functionSource).join('\n'), c);
+  assert.equal(c.setDockNativeShape(c.dockWindow, rects, bounds), true);
+  assert.equal(shapes[0].length, 2, '拖放时临时增加图标行的落点');
+  c.mouseState.poll = () => ({ known: false, held: false });
+  c.tickDockClickThrough();
+  assert.deepEqual(clicks, [false]);
+  assert.deepEqual(shapes[1], rects, '探测失败时收回额外落点，保留图标的原生点击区域');
+  assert.deepEqual(probes, [null]);
+  c.dockRevealed = false;
+  c.tickDockClickThrough();
+  assert.equal(clicks.at(-1), true);
+  assert.equal(shapes.length, 2, '静止时复用已应用的形状');
+});
+
 test('设置白名单接受空闲释放；恢复默认覆盖全部频谱选项且不覆盖用户筐', () => {
   const patchText = main.match(/const SETTINGS_PATCH_KEYS = new Set\(([\s\S]*?)\);/)[1];
   const resetText = main.match(/const RESETTABLE_KEYS = (\[[\s\S]*?\]);/)[1];

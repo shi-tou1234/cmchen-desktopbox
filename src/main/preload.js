@@ -93,6 +93,7 @@ contextBridge.exposeInMainWorld('deskbasket', {
   // 点击 Dock 条目：指向文件夹的弹文件夹弹窗（再点一次收起），其余交给系统打开
   activateDockItem: (itemPath, itemCenterX) =>
     ipcRenderer.invoke('dock:activate', { path: itemPath, itemCenterX }),
+  setDockShape: process.platform === 'win32' ? (rects) => ipcRenderer.send('dock:shape', rects) : null,
   // Dock 空白处鼠标穿透：页面的命中测试结果推给主进程——
   // true = 指针正压在某个条目上（窗口要把鼠标接回来），false = 在空白处（整窗穿透，别挡桌面）
   setDockInteractive: (interactive) =>
