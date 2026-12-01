@@ -83,40 +83,31 @@
       color-mix(in srgb, var(--panel-accent) 6%, var(--panel-bg-solid));
   }
 
-  /* 打开/收起动画：整块内容从图标位置"抽"出来再缩回去（macOS 的文件夹堆栈那种感觉）。
-     变换原点落在 Dock 图标中心（--origin-x 由主进程按锚点算好），底边贴齐。
-     磨砂模式（body.glass）缩放改"轻微下沉 + 淡"，避免和材质底对不上。
-     **窗口本身不做透明度动画**：给挂材质的窗口 setOpacity 会让材质底闪一下。 */
+  /* 面板以 Dock 图标为原点。原生磨砂底固定，只给前景做短距离过渡。 */
   .popup-frame {
     position: absolute;
     inset: 0;
     transform-origin: var(--origin-x, 50%) 100%;
-    will-change: transform, opacity;
-    transition:
-      transform 260ms cubic-bezier(0.34, 1.28, 0.5, 1),
-      opacity 180ms ease-out;
+    transition: transform 185ms cubic-bezier(0.2, 0.75, 0.25, 1),
+                opacity 145ms cubic-bezier(0.2, 0.75, 0.25, 1);
   }
   body.collapsed .popup-frame {
-    transform: translateY(16px) scale(0.28);
+    transform: translateY(7px) scale(0.94);
     opacity: 0;
-    transition:
-      transform 200ms cubic-bezier(0.4, 0, 0.9, 0.4),
-      opacity 150ms ease-in;
+    pointer-events: none;
+    transition: transform 130ms cubic-bezier(0.4, 0, 0.7, 1),
+                opacity 130ms cubic-bezier(0.4, 0, 0.7, 1);
   }
   body.glass .popup-frame {
-    transition:
-      transform 190ms cubic-bezier(0.34, 1.2, 0.5, 1),
-      opacity 170ms ease-out;
+    transition: transform 145ms ease-out, opacity 115ms ease-out;
   }
   body.glass.collapsed .popup-frame {
-    transform: translateY(10px) scale(0.94);
+    transform: translateY(3px);
     opacity: 0;
-    transition:
-      transform 160ms ease-in,
-      opacity 150ms ease-in;
+    transition: transform 100ms ease-in, opacity 100ms ease-in;
   }
-  body.reduce-motion .popup-frame { transition: none; }
-  body.reduce-motion.collapsed .popup-frame { transform: none; }
+  body.reduce-motion .popup-frame,
+  body.reduce-motion.glass .popup-frame { transition: none; transform: none; }
   @media (prefers-reduced-motion: reduce) {
     .popup-frame, body.glass .popup-frame { transition: none; }
     body.collapsed .popup-frame, body.glass.collapsed .popup-frame { transform: none; }

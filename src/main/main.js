@@ -75,9 +75,7 @@ const POPUP_BLUR_RECHECK_MAX = 5;
 // 渲染层报的"拖拽中"多久不更新就作废：拖拽被 Esc 取消之类的情况可能收不到"结束"，
 // 不能让它把弹窗钉在屏幕上
 const POPUP_DRAG_STALE_MS = 30000;
-const POPUP_CLOSE_ANIM_MS = 210; // 收起动画时长：先让渲染层缩回去，再隐藏窗口
-// 磨砂模式的收起更短：内容淡掉就可以收，别让一块空的材质底多晾着（那看着就是"闪一下"）
-const POPUP_CLOSE_ANIM_GLASS_MS = 170;
+const POPUP_CLOSE_FALLBACK_MS = 350; // 渲染进程无法确认动画结束时回收窗口
 // 打开/收起的淡入淡出全部由页面自己用 CSS 做（见 popup.html）。
 // **不要用 setOpacity 去淡窗口**：挂系统材质（磨砂）的窗口改不透明度时，
 // 材质底会先闪一下再跟上，开着和关着都能看见"闪一闪"。
@@ -123,6 +121,7 @@ let popupGlass = null;         // 这个弹窗窗口是用哪种材质建的（�
 let popupPageReady = false;    // 弹窗页面是否已完成首次加载（复用的前提）
 let popupSource = null;        // { kind, payload }：重新取内容（比如往筐里加了东西）时要用
 let popupHideTimer = null;     // 收起动画放完后的"隐藏"定时器
+let popupRevision = 0;        // 区分同一窗口连续打开、关闭的请求
 let popupIdleTimer = null;     // 隐藏之后闲置太久 → 销毁窗口、把内存还给系统（见 POPUP_IDLE_RELEASE_MS）
 let popupOpenedAt = 0;         // 这次打开是什么时候发起的（量"点击到显示"的耗时）
 let popupPainted = false;      // 页面是否已经画出第一帧（没画出来就显示会闪一下空白材质）
@@ -2186,24 +2185,16 @@ function prewarmBasketIcons() {
   if (jobs.length) Promise.all(jobs).catch(() => {});
 }
 
-// 给弹窗载荷补上图标（dataURL）：渲染层拿到就直接塞进 img，不再逐格 IPC。
-// 超过 POPUP_ICON_WAIT_MS 就先开窗，剩下的由渲染层自己补（走同一条缓存链路）。
-const POPUP_ICON_WAIT_MS = 400;
-// 翻目录时等图标的时间要短得多：先出内容、图标随后补上（后台已经预热过）
+// 目录内导航短暂复用图标缓存。弹窗首次展开由页面按可见区域异步取图标。
 const POPUP_NAVIGATE_ICON_WAIT_MS = 120;
-// 只等"进场动画真正会显示"的那批图标（AN-1）：popup.js 的 makeCell 把交错下标 --i
-// 夹在 20（cell.style.setProperty('--i', Math.min(index, 20))），common.css 每格延后 16ms
-// ——也就是说 21 格之后的格子根本不参与 stagger。其余条目不进 await、转后台预热，
-// 免得冷缓存时几十个 shell 解析把展开+进场的帧抢光。400ms race 保留。
-const POPUP_ICON_ANIM_MAX = 21;
+const POPUP_ICON_BATCH_SIZE = 21;
 
-async function withEntryIcons(payload, waitMs = POPUP_ICON_WAIT_MS) {
+async function withEntryIcons(payload, waitMs) {
   const entries = (payload && payload.entries) || [];
   if (!entries.length) return payload;
   const size = payload.iconSize || settings.icon_size;
-  const awaited = entries.slice(0, POPUP_ICON_ANIM_MAX);
-  // 动画范围外的：不等，直接丢进后台预热（renderer 的兜底 getIcon 会命中同一条缓存链）
-  for (const entry of (settings.low_memory ? [] : entries.slice(POPUP_ICON_ANIM_MAX))) {
+  const awaited = entries.slice(0, POPUP_ICON_BATCH_SIZE);
+  for (const entry of (settings.low_memory ? [] : entries.slice(POPUP_ICON_BATCH_SIZE))) {
     if (entry.folderSkin) continue;   // 文件夹画图标包，不用问 shell（省一次抽取）
     shellIcons.iconDataUrl(entry.path, size).catch(() => {});
   }
@@ -2223,7 +2214,7 @@ async function withEntryIcons(payload, waitMs = POPUP_ICON_WAIT_MS) {
   return {
     ...payload,
     entries: entries.map((entry, index) =>
-      index < POPUP_ICON_ANIM_MAX
+      index < POPUP_ICON_BATCH_SIZE
         ? { ...entry, iconUrl: icons.get(entry.path) || '' }
         : entry
     )
@@ -2829,6 +2820,15 @@ function dockTargetAllowed(target) {
 // reason 只进日志：自动收弹窗的路有好几条（鼠标离开、Dock 收起、失焦），
 // 出问题时日志里要能看出是哪条收的
 let popupPinned = false;   // 拖入/拖出发生后置 true：弹窗不再自动关，只认 ✕/Esc/再点一次/换内容
+function finishPopupClose(win, revision) {
+  if (!win || win !== popupWindow || win.isDestroyed() || popupKey || revision !== popupRevision) return false;
+  clearTimeout(popupHideTimer);
+  popupHideTimer = null;
+  win.hide();
+  schedulePopupIdleRelease();
+  return true;
+}
+
 function closeFolderPopup(reason = '?') {
   // 拖入/拖出之后用户要求弹窗保持开着——四条自动收起的路（失焦/离开/Dock 收起/热键）
   // 全部让路；显式的关闭（✕/Esc/再点一次/打开别的筐）照旧
@@ -2836,6 +2836,8 @@ function closeFolderPopup(reason = '?') {
     console.log(`[popup] 已钉住，忽略自动收起（${reason}）`);
     return;
   }
+  if (!popupKey) return;
+  const revision = ++popupRevision;
   console.log(`[popup] 收起（${reason}）`);
   popupPinned = false;
   popupEditorActive = false;          // 显式关闭（✕/Esc/换内容）：输入框没了，状态别留着
@@ -2848,30 +2850,18 @@ function closeFolderPopup(reason = '?') {
   popupPayload = null;
   popupKey = null;
   resetPopupBrowseSession();   // 会话结束：归属白名单的动态部分清掉（SEC-2）
-  if (!popupWindow || popupWindow.isDestroyed()) return;
+  if (reason === '换内容' || !popupWindow || popupWindow.isDestroyed()) return;
   const win = popupWindow;
-  try {
-    win.webContents.send('popup:closing');
-  } catch (_) {
-    /* 页面可能还没就绪：直接隐藏即可 */
+  if (!win.isVisible()) {
+    finishPopupClose(win, revision);
+    return;
   }
-  // 收起动画（内容缩小/淡出）放完先**隐藏**、不销毁：马上又打开的话直接复用这个热窗口——
-  // 不用再起一个渲染进程、不用重新加载页面，图标也在解码缓存里。
-  // 真正闲置久了才释放（见 schedulePopupIdleRelease）：藏着的窗口照样整份占着内存。
-  // 窗口自己不做透明度动画：材质底跟着 setOpacity 会闪（见文件头的说明）。
-  // 减弱动画时不白晾 210/170ms 的空材质底（AN-3，口径同 slideDockTo 的 reduce_motion 分支）。
-  const closeMs = settings.reduce_motion
-    ? 0
-    : popupGlass
-      ? POPUP_CLOSE_ANIM_GLASS_MS
-      : POPUP_CLOSE_ANIM_MS;
-  clearTimeout(popupHideTimer);
-  popupHideTimer = setTimeout(() => {
-    popupHideTimer = null;
-    if (popupWindow !== win || win.isDestroyed()) return;
-    win.hide();
-    schedulePopupIdleRelease();
-  }, closeMs);
+  popupHideTimer = setTimeout(() => finishPopupClose(win, revision), POPUP_CLOSE_FALLBACK_MS);
+  try {
+    win.webContents.send('popup:closing', revision);
+  } catch (_) {
+    finishPopupClose(win, revision);
+  }
 }
 
 // 空闲释放：藏起来很久没人用就把窗口销毁（渲染进程跟着退，内存立刻还给系统）。
@@ -3046,9 +3036,11 @@ async function openFolderPopup(kind, payload, anchorXInDock) {
   mouseState.ensureRunning();
   popupExternalDrag = false;
 
-  // 先关旧弹窗：一是不叠窗，二是它不能出现在磨砂背景的截屏里
+  // 结束旧内容的浏览会话；热窗口可以直接呈现新的内容。
   closeFolderPopup('换内容');
-  clearPopupIdleRelease();   // closeFolderPopup 会给"马上要被复用的窗口"排上释放定时器，这里撤销
+  clearPopupIdleRelease();
+  clearTimeout(popupHideTimer);
+  popupHideTimer = null;
 
   const dockBounds = dockWindow && !dockWindow.isDestroyed() ? dockWindow.getContentBounds() : null;
   // 弹窗贴图标行上沿：窗口顶部那条是放大余量的空白带，拿窗口上沿当地锚会跟着余量飘高（U-1 连带）
@@ -3076,6 +3068,7 @@ async function openFolderPopup(kind, payload, anchorXInDock) {
   const originX = Math.max(0, Math.min(1, (anchorScreenX - rect.x) / rect.width));
   popupPayload = {
     ...data,
+    presentationId: ++popupRevision,
     originX,
     iconSize: settings.icon_size,
     // 页面按这个挑动画：磨砂模式窗口底是整块材质，内容不能缩得太小（见 popup.html）
@@ -3090,17 +3083,12 @@ async function openFolderPopup(kind, payload, anchorXInDock) {
   // 只有材质变了（完全透明 ⇄ 磨砂，材质建窗时锁定）或页面没就绪时才重建。
   const glass = winFactory.glassEnabled(settings);
   if (popupWindow && !popupWindow.isDestroyed() && popupPageReady && popupGlass === glass) {
-    clearTimeout(popupHideTimer);
-    popupHideTimer = null;
     const win = popupWindow;
     win.setTitle(`${APP_NAME} · ${data.name}`);
     setPopupBounds(win, rect);
     popupOpenedAt = t0;
     popupOpenMode = '复用热窗口';
-    withEntryIcons(popupPayload).then((full) => {
-      if (popupWindow !== win || win.isDestroyed()) return;
-      win.webContents.send('popup:data', full);
-    });
+    win.webContents.send('popup:data', popupPayload);
     return win;
   }
 
@@ -4044,17 +4032,17 @@ async function basketPreviewFor(basket) {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win !== popupWindow || !popupPayload) return null;
     popupPageReady = true;      // 页面已就绪，这个窗口之后可以复用
-    return withEntryIcons(rebuildPopupPayload());
+    return rebuildPopupPayload();
   });
 
-  ipcMain.handle('popup:present', async (event) => {
+  ipcMain.handle('popup:present', async (event, revision) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     // showInactive：显示但不抢用户当前应用的焦点（Dock 本身也不抢焦点，体验一致）
     if (win !== popupWindow || win.isDestroyed()) return false;
     // 正在收起（closeFolderPopup 已经把内容清了）：别掐掉隐藏定时器、也别把窗口
     // 重新露出来，让收起动画走完（POP-3）。这一条同时挡住"收起动画期间点到窗口"
     // 把 away 轮询又挂回去、对着马上要隐藏的窗口空转的问题。
-    if (!popupKey || !popupPayload) return false;
+    if (!popupKey || !popupPayload || revision !== popupRevision) return false;
     // 关掉上一次收起留下的隐藏定时器：关闭动画 210ms 内再次打开不能被旧定时器盖掉（POP-3）
     clearTimeout(popupHideTimer);
     popupHideTimer = null;
@@ -4069,9 +4057,9 @@ async function basketPreviewFor(basket) {
           resolve();
         });
       });
-      popupPainted = true;
     }
-    if (win.isDestroyed() || win !== popupWindow) return false;
+    if (win.isDestroyed() || win !== popupWindow || revision !== popupRevision) return false;
+    popupPainted = true;
     // 从"点下去"到"真的看见"花了多久——量弹窗手感的：第一次要起渲染进程，
     // 之后复用热窗口应该只有几毫秒
     if (popupOpenedAt) {
@@ -4079,13 +4067,18 @@ async function basketPreviewFor(basket) {
       popupOpenedAt = 0;
       popupOpenMode = '';
     }
-    win.showInactive();
+    if (!win.isVisible()) win.showInactive();
     // 窗口真露面了才开"鼠标离开就关"的轮询（POP-3）：对隐藏窗口跑没有意义，白留定时器
-    if (win.isVisible()) startPopupAwayWatch();
+    if (!win.isVisible()) return false;
+    startPopupAwayWatch();
     return true;
   });
 
-  ipcMain.handle('popup:close', () => {
+  ipcMain.handle('popup:exit-finished', (event, revision) =>
+    finishPopupClose(BrowserWindow.fromWebContents(event.sender), revision));
+
+  ipcMain.handle('popup:close', (event) => {
+    if (BrowserWindow.fromWebContents(event.sender) !== popupWindow) return false;
     closeFolderPopup('页面要求');
     return true;
   });

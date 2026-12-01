@@ -219,21 +219,6 @@ html, body {
   outline: none;
 }
 
-/* 打开弹窗时格子依次"落位"（#6）：给网格加 .stagger，格子上设 --i 决定延迟。
-   减弱动画（#7）：交错与翻页动画由本文件下面两段规则关掉——body.reduce-motion
-   （本程序设置）与 @media (prefers-reduced-motion: reduce)（系统「减少动效」），
-   两者各自独立、任一命中就直接到位。 */
-.cell { opacity: 1; }
-.popup-grid.stagger .cell {
-  opacity: 0;
-  animation: cell-in 200ms ease-out forwards;
-  animation-delay: calc(var(--i, 0) * 16ms);
-}
-@keyframes cell-in {
-  from { opacity: 0; transform: translateY(8px); }
-  to   { opacity: 1; transform: none; }
-}
-
 /* 翻目录（#5）：进下一级＝新页从右侧推进；回上一级/回筐＝从左侧推进。
    减弱动画时不做这个过渡。 */
 .popup-grid.nav-forward { animation: nav-forward 200ms ease-out; }
@@ -249,7 +234,6 @@ html, body {
 
 /* 系统「减少动效」的开关：与上面的 body.reduce-motion 并列生效，任一命中即关动画（A-1） */
 @media (prefers-reduced-motion: reduce) {
-  .popup-grid.stagger .cell,
   .popup-grid.nav-forward,
   .popup-grid.nav-backward {
     animation: none;
@@ -258,7 +242,6 @@ html, body {
   }
 }
 
-body.reduce-motion .popup-grid.stagger .cell,
 body.reduce-motion .popup-grid.nav-forward,
 body.reduce-motion .popup-grid.nav-backward {
   animation: none;

@@ -46,6 +46,21 @@ app.whenReady().then(async()=>{
  const pinA=path.join(dir,'课件00.pdf'),pinB=path.join(dir,'常用.txt');fs.writeFileSync(pinB,'pin');await call('window.deskbasket.addPathsToBasket("test",'+JSON.stringify([pinB])+')');
  let v=await call('window.deskbasket.pinItems("test",'+JSON.stringify([pinB])+',true)');assert.equal(v.entries[0].path,pinB);assert.equal(store.loadSettings().baskets.find(b=>b.id==='test').pinned[0],pinB);pass('常用固定排序与磁盘持久化');
  await call('window.deskbasket.toggleFolder({kind:"basket",id:"test"},60)');let popup=await until(()=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='DeskBasket · 资料'),'popup');await ready(popup);await sleep(600);assert.equal(await popup.webContents.executeJavaScript('document.querySelectorAll(".pin-badge").length'),1);await popup.webContents.capturePage().then(image=>fs.writeFileSync(path.join(outputDir,'pinned.png'),image.toPNG()));pass('生产弹窗显示固定星标');
+ const popupFrame = code => popup.webContents.executeJavaScript(code);
+ const closeStart = popupFrame(`new Promise(resolve => {
+   const frame = document.querySelector('.popup-frame');
+   frame.addEventListener('transitionrun', () => resolve(true), { once: true });
+   setTimeout(() => resolve(false), 500);
+ })`);
+ await popupFrame('window.deskbasket.popupClose()');
+ assert.equal(await closeStart, true, '关闭应开始实际过渡');
+ assert.equal(popup.isVisible(), true, '过渡开始时原生窗口仍显示');
+ await call('window.deskbasket.toggleFolder({kind:"basket",id:"test"},60)');
+ await until(() => popupFrame("!document.body.classList.contains('collapsed')"), '反向开启');
+ await sleep(380);
+ assert.equal(popup.isVisible(), true, '旧退场完成回调不能收掉重新打开的窗口');
+ assert.equal(await popupFrame("getComputedStyle(document.querySelector('.popup-frame')).opacity"), '1');
+ pass('弹窗实际退场过渡可被再次打开打断');
  let renamed=await popup.webContents.executeJavaScript('window.deskbasket.renameItem("test",'+JSON.stringify(pinB)+',"常用改名.txt")');assert.equal(renamed.ok,true);assert.equal(store.loadSettings().baskets.find(b=>b.id==='test').pinned[0],renamed.path);pass('固定文件重命名后标记跟随');
  v=await popup.webContents.executeJavaScript('window.deskbasket.pinItems("test",'+JSON.stringify([renamed.path])+',false)');assert.equal(v.entries[0].path,pinA);pass('取消固定恢复原手动顺序');
  await popup.webContents.executeJavaScript('reloadHome()');await popup.webContents.executeJavaScript('document.dispatchEvent(new KeyboardEvent("keydown",{key:"a",ctrlKey:true,bubbles:true}));if(selectedEntries().length<2)throw Error("全选失败");selectRange(0,1);if(selectedEntries().length!==2)throw Error("Shift选择失败");');pass('真实渲染层Ctrl+A和Shift多选仍按路径工作');
@@ -54,6 +69,18 @@ app.whenReady().then(async()=>{
  const safe=await popup.webContents.executeJavaScript('window.deskbasket.dragOutItem("test",'+JSON.stringify(renamed.path)+')');await sleep(800);assert.equal(safe.originalRetained,true);assert.equal(fs.existsSync(renamed.path),true);pass('拖出状态通知不回收或删除源文件');
  await popup.webContents.executeJavaScript('window.deskbasket.popupClose()');await sleep(6000);assert.equal(popup.isDestroyed(),true);pass('低内存模式关闭5秒后释放弹窗');
  await call('window.deskbasket.toggleFolder({kind:"basket",id:"test"},60)');popup=await until(()=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='DeskBasket · 资料'),'cold reopen');await ready(popup);assert.ok(await popup.webContents.executeJavaScript('document.querySelectorAll(".cell").length')>=2);pass('释放后冷开正常');await popup.webContents.executeJavaScript('window.deskbasket.popupClose()');
+ await until(() => !popup.isVisible(), '正常结束退场');
+ await call('window.deskbasket.updateSettings({accent_mode:"acrylic",reduce_motion:true})');
+ await call('window.deskbasket.toggleFolder({kind:"basket",id:"test"},60)');
+ popup = await until(() => BrowserWindow.getAllWindows().find(w => w.getTitle() === 'DeskBasket · 资料' && w.isVisible()), '磨砂弹窗');
+ assert.deepEqual(await popupFrame(`(() => {
+   const frame = document.querySelector('.popup-frame');
+   return [document.body.classList.contains('glass'), frame.getAnimations().length, getComputedStyle(frame).opacity];
+ })()`), [true, 0, '1']);
+ await popupFrame('window.deskbasket.popupClose()');
+ await until(() => !popup.isVisible(), '减少动效直接关闭');
+ await call('window.deskbasket.updateSettings({accent_mode:"off",reduce_motion:false})');
+ pass('磨砂弹窗服从减弱动画设置');
  await call('window.deskbasket.openSettings()');const settings=await until(()=>BrowserWindow.getAllWindows().find(w=>w.getTitle().includes('设置')),'settings');await ready(settings);assert.equal(await settings.webContents.executeJavaScript('Boolean(document.getElementById("focusManual")&&document.getElementById("lowMemory"))'),true);
  await settings.webContents.executeJavaScript('window.deskbasket.updateSettings({focus_manual:true})');await sleep(300);assert.equal(dock.isVisible(),false);assert.equal((await call('window.deskbasket.getState()')).focus.active,true);pass('手动专注隐藏Dock且状态可见');
  await settings.webContents.executeJavaScript('window.deskbasket.updateSettings({focus_manual:false})');await sleep(300);assert.equal(dock.isVisible(),true);pass('退出专注恢复Dock');

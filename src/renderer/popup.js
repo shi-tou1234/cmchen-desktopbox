@@ -20,12 +20,10 @@ const iconObserver = new IntersectionObserver(records => {
 }, { rootMargin: '80px' });
 let selection = new Set();   // 选中的条目路径（筐视图支持多选：Ctrl 点选、Shift 连选、Ctrl+A 全选）
 let anchorIndex = -1;        // Shift 连选的起点
-let staggerNext = false;   // 下一次 render 要不要给格子做交错进场（只有"打开"那一次要）
-let staggerTimer = 0;      // 摘 .stagger 的兜底定时器：等不到格子 animationend 时靠它（U-4）
 let focusIndex = -1;       // 键盘光标停在哪个格子（roving tabindex：只有它进 Tab 序列，方向键在它之间挪）
 let reorderDrag = null;    // 进行中的拖动换位手势（见底部「弹窗内拖动换位」）
 let suppressClick = false; // 拖动换位松手后的那次 click 是"拖完了"，别当选择处理
-let closeStamp = 0;        // 收起后清空内容的"代次"：清之前对一下，期间又打开过就别清（见 releaseClosedContent）
+let closeStamp = 0;        // 区分本次开合与之前尚未完成的动画回调
 
 function currentEntries() {
   return (view && view.entries) || [];
@@ -177,8 +175,6 @@ function makeCell(entry, index) {
   cell.dataset.path = entry.path;
   cell.dataset.index = String(index);
   cell.title = entry.path;
-  // 交错进场的节拍：每个格子按序号延后一点（上限 20 格，再多就不至于等太久）
-  cell.style.setProperty('--i', Math.min(index, 20));
 
   const img = document.createElement('img');
   img.draggable = false;   // 图标图片别自己可拖（原生图片拖拽会吃掉换位手势的指针事件）
@@ -313,16 +309,9 @@ async function openEntry(entry) {
   }
 }
 
-// 让弹窗重新露面，并作废页面里"收起动画播完就清空内容"的那次倒计时。
-// popup:present 只 showInactive、不推新载荷；如果此刻正处在收起动画里，页面 320ms 后
-// 会把格子整片清掉（view=null），窗口明明亮着却没内容、输入框也会跟着消失。
+// 菜单操作需要保持窗口可见。旧内容的请求不能重新显示已收起的窗口。
 async function keepPopupOpen() {
-  const ok = await api.popupPresent().catch(() => false);
-  if (ok) {
-    closeStamp += 1;
-    document.body.classList.remove('collapsed');
-  }
-  return ok;
+  return api.popupPresent(homeView?.presentationId).catch(() => false);
 }
 
 let statusHoldUntil = 0;   // 某些提示（如拖出=复制）不想被 2 秒轮询重绘立刻冲掉
@@ -505,7 +494,7 @@ setInterval(async () => {
   try {
     const asked = view;                    // 记下这次问的是哪一版视图
     const fresh = await api.basketGet(asked.basketId);
-    // 期间弹窗收起了（`view` 已被 releaseClosedContent 清成 null）或换了内容：
+    // 期间弹窗收起或换了内容：
     // 这一拍的结果作废，别再拿它去比对/重画
     if (!view || view !== asked || !fresh) return;
     const paths = (a) => JSON.stringify((a.entries || []).map((entry) => [entry.path, entry.pinned]));
@@ -540,41 +529,14 @@ function render(navDirection) {
   document.title = 'DeskBasket · ' + title;
 
   const grid = el('grid');
-  // 上一轮的交错先摘干净再重建（U-4）：空筐 0 格等不到 animationend，交错播完前重绘
-  // 也会把挂着 listener 的最后一个格子换掉——不摘的话 .stagger 永驻，本次打开内每次
-  // 重绘（加文件/改名/2s 轮询/翻目录）都会永久重播整屏交错进场。
-  clearTimeout(staggerTimer);
-  staggerTimer = 0;
-  grid.classList.remove('stagger');
+  grid.classList.remove('nav-forward', 'nav-backward');
   iconObserver.disconnect();
   grid.innerHTML = '';
 
   const entries = view.entries || [];
   for (let i = 0; i < entries.length; i += 1) grid.append(makeCell(entries[i], i));
 
-  // 交错进场（#6）：只在弹窗刚打开那一次铺 .stagger，动画播完摘掉；
-  // 翻目录 / 局部刷新不重播，免得每次动一下整屏格子都在跳。
-  if (staggerNext) {
-    staggerNext = false;
-    grid.classList.remove('nav-forward', 'nav-backward');
-    grid.classList.add('stagger');
-    const cells = grid.querySelectorAll('.cell');
-    const last = cells[cells.length - 1];
-    const stop = () => {
-      grid.classList.remove('stagger');
-      if (last) last.removeEventListener('animationend', stop);
-    };
-    if (last) last.addEventListener('animationend', stop);
-    // 兜底摘除：0 格时没有 last、重绘也会把 last 换掉，等不到 animationend 就靠这个。
-    // 覆盖最长延迟（上限 20 × 16ms = 320ms）+ 时长（200ms）= 520ms，再多留点掉帧余量。
-    staggerTimer = setTimeout(() => {
-      grid.classList.remove('stagger');
-      staggerTimer = 0;
-    }, 600);
-  } else if (navDirection) {
-    // 方向性翻页（#5）：进下一级从左/回上级从右，配合下面的 playNav
-    playNav(navDirection);
-  }
+  if (navDirection) playNav(navDirection);
 
   const hasHome = homeView && view !== homeView;
   el('btnHome').style.display = hasHome ? '' : 'none';
@@ -615,7 +577,7 @@ async function navigate(target, direction) {
 
 async function reloadHome() {
   // 筐内容被移除后刷新当前视图
-  if (!view) return;   // 收起了（内容已被 releaseClosedContent 清空）：没有视图可刷
+  if (!view) return;
   if (view.kind === 'basket') {
     const fresh = await api.popupReady();
     if (fresh) {
@@ -830,7 +792,7 @@ const ghostPos = { x: 0, y: 0 };     // 影子当前渲染位置（每帧向目�
 const ghostTarget = { x: 0, y: 0 };  // 影子要去的位置（=光标）
 
 // 减弱动画（#7）与系统「减少动效」：拖拽的全部动效（影子、滑位、落定）一起关
-function reorderMotionOk() {
+function motionEnabled() {
   return !document.body.classList.contains('reduce-motion') &&
     !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
@@ -845,7 +807,7 @@ function flipCells(grid, mutate) {
     if (rect.width || rect.height) before.set(node, rect);
   }
   mutate();
-  if (!reorderMotionOk()) return;
+  if (!motionEnabled()) return;
   for (const [node, rect0] of before) {
     if (!node.isConnected) continue;
     const rect1 = node.getBoundingClientRect();
@@ -912,7 +874,7 @@ function liftCell(drag, event) {
   };
   dragGhost = ghost;
   drag.placeGhost();
-  if (reorderMotionOk()) {
+  if (motionEnabled()) {
     const step = () => {
       if (!dragGhost) { ghostRaf = 0; return; }
       ghostPos.x += (ghostTarget.x - ghostPos.x) * 0.42;   // 每帧向光标滑 42%：跟手又有一点惯性
@@ -933,7 +895,7 @@ function retireGhost(targetRect) {
     cancelAnimationFrame(ghostRaf);
     ghostRaf = 0;
   }
-  if (!reorderMotionOk() || !targetRect) {
+  if (!motionEnabled() || !targetRect) {
     ghost.remove();
     return;
   }
@@ -1067,7 +1029,7 @@ function reorderDragMove(event) {
   }
   ghostTarget.x = event.clientX;
   ghostTarget.y = event.clientY;
-  if (!reorderMotionOk() && drag.placeGhost) drag.placeGhost();   // 无动画：影子钉在光标上
+  if (!motionEnabled() && drag.placeGhost) drag.placeGhost();   // 无动画：影子钉在光标上
   // 探出弹窗客户区 = 用户要拖出去：换位作废，OS 拖拽从当前光标位置接手
   if (
     event.clientX < 0 || event.clientY < 0 ||
@@ -1182,7 +1144,7 @@ async function reorderDragEnd(event) {
     const landed = el('grid').querySelector(`[data-path="${CSS.escape(entry.path)}"]`);
     if (landed) {
       retireGhost(landed.getBoundingClientRect());
-      if (reorderMotionOk()) {
+      if (motionEnabled()) {
         landed.classList.add('just-dropped');
         landed.addEventListener('animationend', () => landed.classList.remove('just-dropped'), { once: true });
       }
@@ -1405,10 +1367,9 @@ function syncCardRadius() {
   document.documentElement.style.setProperty('--card-radius', `${8 / (window.devicePixelRatio || 1)}px`);
 }
 
-// 铺开一份内容并播"从图标抽出来"的动画。
-// 图标已经在载荷里（主进程算好的 dataURL），所以这一帧就是终态、没有待解码的图片。
-function showPayload(payload) {
-  closeStamp += 1;   // 有新内容了：作废还在排队的那次"收起后清空"
+async function showPayload(payload) {
+  const stamp = ++closeStamp;
+  const alreadyRendered = Boolean(view);
   view = payload;
   homeView = payload;
   selection = new Set();
@@ -1433,50 +1394,37 @@ function showPayload(payload) {
   if (Number.isFinite(payload.originX)) {
     document.documentElement.style.setProperty('--origin-x', payload.originX * 100 + '%');
   }
-  // 先回到"收起"态再铺内容：收起态是完全透明的，所以此时窗口里既看不见旧内容、
-  // 也看不见新内容，什么时候显示都不会闪。
-  document.body.classList.add('collapsed');
-  staggerNext = true;   // 这次打开：格子依次进场（#6）
   render();
-  // **不能等 requestAnimationFrame 再显示窗口**：隐藏中的窗口 Chromium 不跑 rAF，
-  // 复用热窗口时（窗口是隐藏的）会一直等不到回调 —— 表现就是"文件夹打不开"。
-  // 所以这里直接显示：新建窗口由主进程等 ready-to-show（页面首帧）把关；
-  // 复用窗口里显示的也是"透明的内容"，不会露出旧画面。
-  api.popupPresent().then(() => {
-    const expand = () => document.body.classList.remove('collapsed');
-    requestAnimationFrame(() => requestAnimationFrame(expand));
-    // 兜底：窗口刚显示时合成器可能还没开始出帧，别让内容一直缩着不动
-    setTimeout(expand, 120);
-  });
+  const animate = motionEnabled();
+  if (!animate) document.body.classList.remove('collapsed');
+  const ok = await api.popupPresent(payload.presentationId).catch(() => false);
+  if (!ok || !animate || stamp !== closeStamp) return;
+  const expand = () => {
+    if (stamp === closeStamp) document.body.classList.remove('collapsed');
+  };
+  // 正在收起时直接让 CSS 从当前插值反向。全新内容先让原生窗口呈现初始帧。
+  if (alreadyRendered) expand();
+  else requestAnimationFrame(expand);
 }
 
-// 主进程要收窗口时先让我们播"收回"动画
-if (api.onPopupClosing) {
-  api.onPopupClosing(() => {
-    document.body.classList.add('collapsed');
-    releaseClosedContent();
-  });
-}
-
-// 收起之后把格子整片还回去（内存）：窗口是复用的，收起只是 hide——DOM 和解码过的图标位图
-// 会一直躺在渲染进程里。一个装了几百个条目的筐，光这一步就是几十 MB。下次打开主进程会把
-// 完整载荷重新推过来（onPopupData），所以清掉不影响任何功能。
-// 等收起动画放完再清（清早了会看见内容在收缩途中先空掉）；期间又被打开就作废这次清理。
-function releaseClosedContent() {
+api.onPopupClosing(async (revision) => {
   const stamp = ++closeStamp;
-  setTimeout(() => {
-    if (closeStamp !== stamp) return;                        // 期间又打开了：新内容留着
-    if (!document.body.classList.contains('collapsed')) return;
-    iconObserver.disconnect();
-    el('grid').replaceChildren();
-    view = null;
-    homeView = null;
-    selection = new Set();
-    anchorIndex = -1;
-    focusIndex = -1;
-    clearReorderDrag();
-  }, 320);
-}
+  document.body.classList.add('collapsed');
+  // getAnimations 会解析新样式。减弱动画或尚未展开时没有过渡，直接确认。
+  const transitions = document.querySelector('.popup-frame').getAnimations();
+  await Promise.allSettled(transitions.map(animation => animation.finished));
+  if (stamp !== closeStamp) return;
+  await api.popupExitFinished(revision).catch(() => false);
+  if (stamp !== closeStamp) return;
+  iconObserver.disconnect();
+  el('grid').replaceChildren();
+  view = null;
+  homeView = null;
+  selection = new Set();
+  anchorIndex = -1;
+  focusIndex = -1;
+  clearReorderDrag();
+});
 // 弹窗窗口是复用的：新内容从这里送进来（不用重新加载页面，动画从第一帧就顺）
 if (api.onPopupData) api.onPopupData((payload) => {
   if (payload) showPayload(payload);
@@ -1484,10 +1432,5 @@ if (api.onPopupData) api.onPopupData((payload) => {
 
 (async () => {
   const payload = await api.popupReady();
-  if (!payload) {
-    // 主进程不认这个窗口（已被顶掉）：直接关闭，别显示一片空白
-    await api.popupClose();
-    return;
-  }
-  showPayload(payload);
+  if (payload && !homeView && closeStamp === 0) showPayload(payload);
 })();

@@ -116,7 +116,8 @@ contextBridge.exposeInMainWorld('deskbasket', {
 
   // 文件夹弹窗（自研磨砂）
   popupReady: () => ipcRenderer.invoke('popup:ready'),
-  popupPresent: () => ipcRenderer.invoke('popup:present'),
+  popupPresent: (revision) => ipcRenderer.invoke('popup:present', revision),
+  popupExitFinished: (revision) => ipcRenderer.invoke('popup:exit-finished', revision),
   popupClose: () => ipcRenderer.invoke('popup:close'),
   // 有东西正拖在弹窗上（dragover→true，拖出窗口或放下→false）：拖拽期间主进程不自动收弹窗
   popupDragState: (dragging) =>
@@ -133,7 +134,7 @@ contextBridge.exposeInMainWorld('deskbasket', {
   resizePopup: (width, height) => ipcRenderer.invoke('popup:resize', { width, height }),
   // 主进程要收窗口时先通知渲染层播"收回"动画
   onPopupClosing: (handler) => {
-    const listener = () => handler();
+    const listener = (_event, revision) => handler(revision);
     ipcRenderer.on('popup:closing', listener);
     return () => ipcRenderer.removeListener('popup:closing', listener);
   },
