@@ -78,6 +78,20 @@ public static class DeskBasketMouse {
     [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int Size; public RECT Monitor; public RECT Work; public uint Flags; }
     [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+
+    // 虚拟桌面的四条边（SM_XVIRTUALSCREEN 等）。多屏时它是所有显示器的并集。
+    const int SM_XVIRTUALSCREEN = 76;
+    const int SM_YVIRTUALSCREEN = 77;
+    const int SM_CXVIRTUALSCREEN = 78;
+    const int SM_CYVIRTUALSCREEN = 79;
+
+    // 四边都在 2px 容差内对齐才算同一块矩形（Win10/11 会有几像素的边框差异）。
+    static bool SameRect(RECT rect, int left, int top, int right, int bottom) {
+        return Math.Abs(rect.Left - left) <= 2 && Math.Abs(rect.Top - top) <= 2 &&
+            Math.Abs(rect.Right - right) <= 2 && Math.Abs(rect.Bottom - bottom) <= 2;
+    }
+
     public static bool Fullscreen() {
         IntPtr hwnd = GetForegroundWindow();
         if (hwnd == IntPtr.Zero || IsIconic(hwnd)) return false;
@@ -88,8 +102,14 @@ public static class DeskBasketMouse {
         RECT rect; if (!GetWindowRect(hwnd, out rect)) return false;
         MONITORINFO info = new MONITORINFO(); info.Size = Marshal.SizeOf(info);
         if (!GetMonitorInfo(MonitorFromWindow(hwnd, 2), ref info)) return false;
-        return Math.Abs(rect.Left-info.Monitor.Left) <= 2 && Math.Abs(rect.Top-info.Monitor.Top) <= 2 &&
-            Math.Abs(rect.Right-info.Monitor.Right) <= 2 && Math.Abs(rect.Bottom-info.Monitor.Bottom) <= 2;
+        if (SameRect(rect, info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom)) return true;
+
+        // 无边框全屏在多屏下常常铺满整个虚拟桌面，矩形既不等于哪一块屏，也不落在
+        // MonitorFromWindow 返回的那一块上——只比单块屏会漏判，Dock 于是在游戏里浮出来。
+        // 单屏时虚拟桌面等于该显示器，上面一条已经命中，这里不会改变单屏行为。
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        return vw > 0 && vh > 0 && SameRect(rect, vx, vy, vx + vw, vy + vh);
     }
 
     public static string Report() {
