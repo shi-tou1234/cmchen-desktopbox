@@ -1,0 +1,28 @@
+name: test
+
+# 日常提交与 PR 都跑一遍单元测试。
+# 原来的 release.yml 只在推 v* 标签时触发，244 项测试平时不执行，
+# 改坏了要等到发版那一刻才发现。这里把同一套命令挪到每次 push。
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      # 与 release.yml 保持一致：测试是纯 Node 的（不 require electron），
+      # 但依赖树里有 electron 包，仍照发布流程装一遍，避免两处行为分叉。
+      - run: npm ci
+      - run: npm test
