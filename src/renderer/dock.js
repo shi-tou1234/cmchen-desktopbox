@@ -1,7 +1,7 @@
 'use strict';
 
 // Dock 页面：条目渲染 + Nexus 式悬停放大 + 点击弹跳/回弹 + 拖拽排序 + 拖入落筐 + FLIP 进出场。
-// 动画全部由一个会自己停歇的逐帧循环（tick）驱动：全部静止就停（mousemove 会用 ensureTick 唤醒），省得占着合成器。
+// 悬停、布局和点击动画共用会自行停歇的 tick。
 
 const api = window.deskbasket;
 const dockEl = document.getElementById('dock');
@@ -65,6 +65,7 @@ function motionOff() {
   return reduceMotion || Boolean(systemReduceMotion && systemReduceMotion.matches);
 }
 let entries = [];       // { type:'special', id, name } | { type:'weather', id, name } | { type:'basket', id, name, color } | { type:'shortcut', path }
+let openFolderKey = null;
 let nodes = [];         // 与 entries 对齐的动画节点
 // 天气快照（主进程每 15 分钟刷一次）：天气条目的图标与那行气温都读它
 let weatherState = null;
@@ -193,7 +194,7 @@ function makeNode(entry) {
   // 这里**不**监听 pointerleave 立刻收卡：鼠标从图标挪到卡片上必然先离开图标，
   // 立刻收就永远看不成卡片；收卡由主进程的轮询接管（鼠标离开 Dock 与卡片 500ms 才收）。
 
-  // 按下压一下、松手弹回来（弹簧在 tick 里积分），点开时再向上跳一下
+  // 按下与松手由 tick 积分；打开时图标向上弹一下。
   item.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
     node.pressTarget = 1;
@@ -208,14 +209,11 @@ function makeNode(entry) {
   item.addEventListener('dragstart', releasePress);
 
   item.addEventListener('click', () => {
-    if (!motionOff()) {
-      node.hopAt = performance.now();
-      ensureTick();
+    if (entry.type !== 'basket' && entry.type !== 'shortcut') {
+      playDockHop(node);
     }
-    const rect = item.getBoundingClientRect();
-    const centerX = rect.left + rect.width / 2;
     if (entry.type === 'basket') {
-      api.toggleFolder({ kind: 'basket', id: entry.id }, centerX);
+      toggleBasketFromDock(node);
     } else if (entry.type === 'weather') {
       // 点天气 = 打开 Windows 自带的天气应用；顺手把悬停卡片收掉（鼠标这会儿还在图标上）
       api.hideWeatherCard();
@@ -231,7 +229,10 @@ function makeNode(entry) {
         }
       });
     } else {
-      api.activateDockItem(entry.path, centerX).then((result) => {
+      api.activateDockItem(entry.path, folderAnchor(node)).then((result) => {
+        if (result?.opened === 'popup' || result?.opened === 'app') {
+          playDockHop(node);
+        }
         if (result && result.opened === 'app' && result.ok === false) {
           api.alertMessage('打不开这一项：\n' + entry.path);
         }
@@ -254,8 +255,7 @@ function makeNode(entry) {
       ).then((picked) => {
         if (!picked) return;
         if (picked === 'open') {
-          const rect = item.getBoundingClientRect();
-          api.toggleFolder({ kind: 'basket', id: entry.id }, rect.left + rect.width / 2);
+          toggleBasketFromDock(node);
         } else if (picked === 'prune') {
           api.pruneMissing(entry.id);
         } else if (picked === 'rename') {
@@ -297,22 +297,12 @@ function makeNode(entry) {
         }
       });
     } else if (entry.type === 'special') {
-      // 开始菜单图标挂「一键整理桌面」的入口（1.4.0）：桌面乱不乱，从「开始」旁边最顺手
-      const menu = entry.id === 'windows'
-        ? [
-            { key: 'open', label: '打开' },
-            { key: 'organize', label: '一键整理桌面…' },
-            { separator: true },
-            { key: 'remove', label: '从 Dock 移除' }
-          ]
-        : [
-            { key: 'open', label: '打开' },
-            { separator: true },
-            { key: 'remove', label: '从 Dock 移除' }
-          ];
-      window.showContextMenu(menu, event).then((picked) => {
+      window.showContextMenu([
+        { key: 'open', label: '打开' },
+        { separator: true },
+        { key: 'remove', label: '从 Dock 移除' }
+      ], event).then((picked) => {
         if (picked === 'open') api.openSpecial(entry.id);
-        else if (picked === 'organize') api.openOrganizer();
         else if (picked === 'remove') api.removeDockSpecial(entry.id);
       });
     } else {
@@ -395,6 +385,33 @@ function layoutRect(el) {
   el.style.transform = saved;
   return rect;
 }
+
+function folderAnchor(node) {
+  const original = node.el.style.transform;
+  node.el.style.transform = '';
+  const rect = (node.stack || node.img).getBoundingClientRect();
+  node.el.style.transform = original;
+  return { centerX: rect.left + rect.width / 2, top: rect.top };
+}
+
+function toggleBasketFromDock(node) {
+  api.toggleFolder({ kind: 'basket', id: node.entry.id }, folderAnchor(node)).then((result) => {
+    if (result?.open) playDockHop(node);
+  });
+}
+
+function playDockHop(node) {
+  if (motionOff()) return;
+  const current = node.el.isConnected ? node : nodes.find(item => item.key === node.key);
+  if (!current) return;
+  current.hopAt = performance.now();
+  ensureTick();
+}
+
+api.onDockFolderActive((key) => {
+  openFolderKey = key;
+  ensureTick();
+});
 
 let lastDockShape = '';
 
@@ -738,7 +755,7 @@ function tick() {
   for (const node of nodes) {
     // 悬停联动
     let target = 0;
-    if (pointer) {
+    if (pointer && node.key !== openFolderKey) {
       const dx = Math.abs(pointer.x - node.centerX);
       const dy = Math.abs(pointer.y - node.centerY);
       target = cosineFalloff(dx, iconSize * RANGE_X) * cosineFalloff(dy, iconSize * RANGE_Y);
@@ -916,10 +933,7 @@ document.addEventListener('drop', async (event) => {
   const result = await api.addPathsToBasket(basket.entry.id, paths);
   if (!result) return;
   flashCaption(basket, '＋' + result.added);
-  if (!motionOff()) {
-    basket.hopAt = performance.now();
-    ensureTick();
-  }
+  playDockHop(basket);
 });
 
 // ---------------------------------------------------------------- 状态同步

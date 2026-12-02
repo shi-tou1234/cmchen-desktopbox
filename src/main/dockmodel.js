@@ -204,6 +204,29 @@ function popupGeometry(area, dockBounds, anchorCenterX, popupSize, edgeGap = 8, 
   return { x, y, width: popupSize.width, height: popupSize.height };
 }
 
+// 文件夹面板与 Dock 图标共用接合点。坐标使用 Electron 的逻辑像素。
+function folderPopupLayout(area, dock, rowTop, anchor, size, edge = 8, left) {
+  const bounded = (value, min, max) => Math.max(min, Math.min(max, value));
+  const center = typeof anchor === 'number' ? anchor : anchor?.centerX;
+  const fromDock = dock && Number.isFinite(center);
+  const iconX = fromDock ? dock.x + bounded(center, 0, dock.width) : area.x + area.width / 2;
+  const localTop = anchor?.top;
+  const iconY = fromDock && Number.isFinite(localTop) && localTop >= 0 && localTop < dock.height
+    ? dock.y + localTop
+    : fromDock ? rowTop : area.y + area.height - edge;
+  const top = area.y + edge;
+  const bottom = bounded(Math.round(iconY + (fromDock ? 2 : 0)),
+    top + Math.min(160, area.height - edge * 2), area.y + area.height - edge);
+  const width = Math.min(size.width, area.width - edge * 2);
+  const height = Math.min(size.height, bottom - top);
+  const x = bounded(Math.round(left ?? iconX - width / 2), area.x + edge, area.x + area.width - edge - width);
+  const anchorX = bounded(iconX - x, 0, width);
+  return {
+    bounds: { x, y: bottom - height, width, height },
+    motion: { anchorX, attached: Boolean(fromDock) }
+  };
+}
+
 // 鼠标是否落在 bounds（含 pad 余量）内——弹窗「离开即关」的判定基础
 function pointNearBounds(point, bounds, pad = 0) {
   if (!bounds || !point) return false;
@@ -442,6 +465,7 @@ module.exports = {
   displayName,
   easeOutBack,
   findIndex,
+  folderPopupLayout,
   foregroundBlocksDock,
   hiddenGeometry,
   isCollectable,

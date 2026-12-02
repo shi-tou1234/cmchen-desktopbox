@@ -508,6 +508,28 @@ test('弹窗位置：Dock 不在时退化为工作区底部居中', () => {
   assert.strictEqual(Math.round(rect.x + 240), 960);
 });
 
+test('多排 Dock 按被点击图标所在的行接合文件夹弹窗', () => {
+  const area = { x: -1440, y: 0, width: 1440, height: 900 };
+  const dock = { x: -1430, y: 650, width: 380, height: 210 };
+  const first = dockmodel.folderPopupLayout(area, dock, 700,
+    { centerX: 26, top: 50 }, { width: 480, height: 440 });
+  const second = dockmodel.folderPopupLayout(area, dock, 700,
+    { centerX: 26, top: 130 }, { width: 480, height: 440 });
+  assert.equal(first.bounds.x, area.x + 8);
+  assert.equal(first.bounds.x + first.motion.anchorX, dock.x + 26);
+  assert.equal(first.bounds.y + first.bounds.height, 702);
+  assert.equal(second.bounds.y + second.bounds.height, 782);
+});
+
+test('文件夹太高时从上方缩短，图标接合点留在屏幕内', () => {
+  const area = { x: 0, y: 0, width: 540, height: 420 };
+  const dock = { x: 240, y: 240, width: 300, height: 170 };
+  const result = dockmodel.folderPopupLayout(area, dock, 300,
+    { centerX: 240, top: 58 }, { width: 620, height: 600 });
+  assert.deepEqual(result.bounds, { x: 8, y: 8, width: 524, height: 292 });
+  assert.equal(result.bounds.x + result.motion.anchorX, 480);
+});
+
 test('点在边界内判定：含余量，出界为假', () => {
   const bounds = { x: 100, y: 200, width: 300, height: 150 };
   assert.strictEqual(dockmodel.pointNearBounds({ x: 250, y: 275 }, bounds), true);

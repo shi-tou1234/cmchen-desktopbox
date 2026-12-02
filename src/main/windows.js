@@ -192,21 +192,19 @@ function listDisplays() {
   }));
 }
 
-// 文件夹弹窗：跟随「磨砂模式」设置——完全透明模式就是全透明，磨砂模式挂系统材质。
+// 文件夹弹窗的透明表面同时绘制内容和底色，整张面板在同一层开合。
 // 置顶可聚焦（聚焦才能在失焦时自动关闭），不进任务栏。
 // **刻意 resizable:false**：Windows 可缩放的无边框窗口左/右/下各有一圈 8px 隐形 resize 边、
 // 顶部没有，页面永远画不到那圈里——1.3 的悬浮卡片就被它衬成了"套盒"。关掉原生缩放后
-// 客户区＝窗口矩形，卡片才能铺满浑然一体；缩放走页面右下角把手（popup:resize → setBounds，
+// 客户区＝窗口矩形，卡片才能铺满浑然一体；缩放走页面右上角把手（popup:resize → setBounds，
 // setBounds 不受 resizable 影响）。
-// 材质和 transparent 在窗口创建时锁定，所以改了模式要重新开一次弹窗才生效（本来就是每次点开重建）。
-// hasShadow：软投影交给窗口原生投影画在窗口矩形之外。
+
 function createPopupWindow(options = {}) {
   const {
     width = 480,
     height = 460,
     x,
     y,
-    glass = true,
     title = 'DeskBasket 文件夹'
   } = options;
   const win = new BrowserWindow({
@@ -216,7 +214,7 @@ function createPopupWindow(options = {}) {
     ...(Number.isInteger(y) ? { y } : {}),
     frame: false,
     show: false,
-    hasShadow: true,
+    hasShadow: false,
     // 缩放只走页面把手（见上），窗口本身不吃原生 resize 边
     resizable: false,
     maximizable: false,
@@ -228,7 +226,7 @@ function createPopupWindow(options = {}) {
     title,
     icon: APP_ICON,
     webPreferences: rendererPrefs(),
-    ...glassOptions(glass)
+    ...glassOptions(false)
   });
   win.setAlwaysOnTop(true, 'floating');
   win.setMenuBarVisibility?.(false);

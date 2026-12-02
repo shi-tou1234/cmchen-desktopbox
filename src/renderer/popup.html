@@ -19,17 +19,12 @@
      */
 
   :root {
-    /* 卡片圆角必须贴着 Windows 原生窗口圆角画。无边框 acrylic 窗口的可见轮廓是 DWM
-       裁出来的（实测本机：8 物理像素的圆角，不随 DPI 放大——150% 缩放下仍是 8px）。
-       页面圆角比它大时，两道弧之间会露出一圈没染过色的 acrylic 材质，原生裁剪还是硬边
-       （带台阶），叠上原生投影就成了用户报的「边框小毛刺 / 像叠了好几张贴图」。
-       精确值由 popup.js 按 devicePixelRatio 写入（8/dpr），这里给读不到时的兜底。 */
     --card-radius: 8px;
     --cell-radius: 12px;
     /* 深色主题：宝石玻璃。--basket-accent 由 JS 设成 Dock 上那颗筐的颜色，
        缺失（dir 视图）时回落一颗系统蓝 */
     --panel-accent: var(--basket-accent, #6e9bfe);
-    --panel-bg: rgba(21, 24, 33, 0.80);
+    --panel-bg: rgba(21, 24, 33, 0.87);
     --panel-bg-solid: rgba(22, 25, 34, 0.90);
     --panel-edge: rgba(255, 255, 255, 0.10);
     --panel-gloss: rgba(255, 255, 255, 0.12);
@@ -44,7 +39,7 @@
   @media (prefers-color-scheme: light) {
     :root {
       --panel-accent: var(--basket-accent, #3b74e0);
-      --panel-bg: rgba(250, 250, 254, 0.78);
+      --panel-bg: rgba(250, 250, 254, 0.86);
       --panel-bg-solid: rgba(252, 252, 255, 0.94);
       --panel-edge: rgba(28, 34, 52, 0.10);
       --panel-gloss: rgba(255, 255, 255, 0.9);
@@ -60,10 +55,11 @@
 
   /* ---------------------------------------------------------------- 面板
      底色 = 深玻璃罩一层筐色彩调；右上角一汪筐色"极光"、左下角一点补光，
-     顶边一道内高光。磨砂模式透系统材质，完全透明模式近实底。 */
+     顶边一道内高光。底色和内容在同一张透明表面上合成。 */
   .card {
     position: absolute;
     inset: 0;
+    isolation: isolate;
     border-radius: var(--card-radius);
     display: flex;
     flex-direction: column;
@@ -83,34 +79,26 @@
       color-mix(in srgb, var(--panel-accent) 6%, var(--panel-bg-solid));
   }
 
-  /* 面板以 Dock 图标为原点。原生磨砂底固定，只给前景做短距离过渡。 */
   .popup-frame {
     position: absolute;
     inset: 0;
-    transform-origin: var(--origin-x, 50%) 100%;
-    transition: transform 185ms cubic-bezier(0.2, 0.75, 0.25, 1),
-                opacity 145ms cubic-bezier(0.2, 0.75, 0.25, 1);
+    transform-origin: var(--origin-x, 50%) bottom;
   }
-  body.collapsed .popup-frame {
-    transform: translateY(7px) scale(0.94);
-    opacity: 0;
+  body.popup-moving .popup-frame { will-change: transform, opacity; }
+  body.collapsed .popup-frame { opacity: 0; pointer-events: none; }
+
+  body.attached .popup-frame::after {
+    content: '';
+    position: absolute;
+    z-index: 1;
+    bottom: 0;
+    left: clamp(16px, var(--origin-x, 50%), calc(100% - 16px));
+    width: 24px;
+    height: 3px;
+    transform: translateX(-50%);
+    border-radius: 3px 3px 0 0;
+    background: color-mix(in srgb, var(--panel-accent) 75%, transparent);
     pointer-events: none;
-    transition: transform 130ms cubic-bezier(0.4, 0, 0.7, 1),
-                opacity 130ms cubic-bezier(0.4, 0, 0.7, 1);
-  }
-  body.glass .popup-frame {
-    transition: transform 145ms ease-out, opacity 115ms ease-out;
-  }
-  body.glass.collapsed .popup-frame {
-    transform: translateY(3px);
-    opacity: 0;
-    transition: transform 100ms ease-in, opacity 100ms ease-in;
-  }
-  body.reduce-motion .popup-frame,
-  body.reduce-motion.glass .popup-frame { transition: none; transform: none; }
-  @media (prefers-reduced-motion: reduce) {
-    .popup-frame, body.glass .popup-frame { transition: none; }
-    body.collapsed .popup-frame, body.glass.collapsed .popup-frame { transform: none; }
   }
 
   /* ---------------------------------------------------------------- 头部
@@ -368,14 +356,14 @@
     pointer-events: none;
   }
 
-  /* 右下角的拖拽调尺寸把手：三个小点，鼠标靠近才亮 */
+  /* 底边接在 Dock 图标上，面板从右上角向外调整。 */
   .resize-grip {
     position: absolute;
     right: 5px;
-    bottom: 5px;
-    width: 18px;
-    height: 18px;
-    cursor: nwse-resize;
+    top: 0;
+    width: 16px;
+    height: 16px;
+    cursor: nesw-resize;
     opacity: 0.3;
     touch-action: none;
   }
@@ -384,7 +372,7 @@
     content: '';
     position: absolute;
     right: 3px;
-    bottom: 3px;
+    top: 3px;
     width: 9px;
     height: 9px;
     background:
@@ -539,6 +527,7 @@
     </section>
     <div class="resize-grip" id="grip" title="拖动调整窗口大小"></div>
   </div>
+  <script src="popupMotion.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

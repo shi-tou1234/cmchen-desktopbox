@@ -91,8 +91,8 @@ contextBridge.exposeInMainWorld('deskbasket', {
   showWeatherCard: (itemCenterX) => ipcRenderer.invoke('weather:card-show', { itemCenterX }),
   hideWeatherCard: () => ipcRenderer.invoke('weather:card-hide'),
   // 点击 Dock 条目：指向文件夹的弹文件夹弹窗（再点一次收起），其余交给系统打开
-  activateDockItem: (itemPath, itemCenterX) =>
-    ipcRenderer.invoke('dock:activate', { path: itemPath, itemCenterX }),
+  activateDockItem: (itemPath, anchor) =>
+    ipcRenderer.invoke('dock:activate', { path: itemPath, anchor }),
   setDockShape: process.platform === 'win32' ? (rects) => ipcRenderer.send('dock:shape', rects) : null,
   // Dock 空白处鼠标穿透：页面的命中测试结果推给主进程——
   // true = 指针正压在某个条目上（窗口要把鼠标接回来），false = 在空白处（整窗穿透，别挡桌面）
@@ -106,8 +106,11 @@ contextBridge.exposeInMainWorld('deskbasket', {
     return () => ipcRenderer.removeListener('dock:pointer', listener);
   },
   // 点击 Dock 里的筐（文件夹）：切换对应弹窗
-  toggleFolder: (payload, itemCenterX) =>
-    ipcRenderer.invoke('folder:toggle', { ...payload, itemCenterX }),
+  toggleFolder: (payload, anchor) =>
+    ipcRenderer.invoke('folder:toggle', { ...payload, anchor }),
+  onDockFolderActive: (handler) => {
+    ipcRenderer.on('dock:folder-active', (_event, key) => handler(key));
+  },
 
   // 文件
   getIcon: (target, size) => ipcRenderer.invoke('file:icon', { path: target, size }),
@@ -116,9 +119,10 @@ contextBridge.exposeInMainWorld('deskbasket', {
 
   // 文件夹弹窗（自研磨砂）
   popupReady: () => ipcRenderer.invoke('popup:ready'),
+  popupRefresh: (revision) => ipcRenderer.invoke('popup:refresh', revision),
   popupPresent: (revision) => ipcRenderer.invoke('popup:present', revision),
   popupExitFinished: (revision) => ipcRenderer.invoke('popup:exit-finished', revision),
-  popupClose: () => ipcRenderer.invoke('popup:close'),
+  popupClose: revision => ipcRenderer.invoke('popup:close', revision),
   // 有东西正拖在弹窗上（dragover→true，拖出窗口或放下→false）：拖拽期间主进程不自动收弹窗
   popupDragState: (dragging) =>
     ipcRenderer.send('popup:drag-state', { dragging: Boolean(dragging) }),
@@ -130,8 +134,8 @@ contextBridge.exposeInMainWorld('deskbasket', {
   // 行内改名输入框开着/关了：期间主进程不许自动收弹窗（否则名字白改）
   popupRenameState: (active) =>
     ipcRenderer.invoke('popup:rename-state', { active: Boolean(active) }),
-  // 拖右下角改弹窗大小：主进程负责夹范围并落到该屏工作区内，尺寸随后被记住（#3）
-  resizePopup: (width, height) => ipcRenderer.invoke('popup:resize', { width, height }),
+  // 拖上角改弹窗大小，主进程将面板底边保持在原图标处。
+  resizePopup: (revision, width, height) => ipcRenderer.invoke('popup:resize', { revision, width, height }),
   // 主进程要收窗口时先通知渲染层播"收回"动画
   onPopupClosing: (handler) => {
     const listener = (_event, revision) => handler(revision);
@@ -149,14 +153,7 @@ contextBridge.exposeInMainWorld('deskbasket', {
 
   // 设置
   openSettings: () => ipcRenderer.invoke('window:settings'),
-  // 一键整理（1.4.0）
-  openOrganizer: () => ipcRenderer.invoke('window:organize'),
-  organizePlan: () => ipcRenderer.invoke('organize:plan'),
-  organizeExecute: (groups) => ipcRenderer.invoke('organize:execute', { groups }),
-  organizeRules: (rules, exclude) => ipcRenderer.invoke('organize:rules', { rules, exclude }),
-  organizeForgetUndo: () => ipcRenderer.invoke('organize:forget-undo'),
   pinItems: (basketId, paths, pinned) => ipcRenderer.invoke('basket:pin', { basketId, paths, pinned }),
-  organizeUndo: () => ipcRenderer.invoke('organize:undo'),
   // 空格预览 QuickLook（1.4.0）
   previewOpen: (payload) => ipcRenderer.invoke('preview:open', payload),
   dragOutItem: (basketId, path) => ipcRenderer.invoke('basket:drag-out', { basketId, path }),

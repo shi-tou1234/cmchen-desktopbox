@@ -27,7 +27,6 @@ assets/          图标资源：应用图标 + folders/ 下 12 张 Kimicon 文�
 | `store.js` | settings.json 读写、默认值、字段归一化 | 纯逻辑，有单测 |
 | `baskets.js` / `basketfiles.js` | 筐的数据模型 / 文件搬运管线（保护集、跨卷回退） | 纯逻辑，有单测 |
 | `folderskins.js` | 弹窗里文件夹的外观：把 12 款 Kimicon 分给各文件夹（同窗口不重款、分过的不再变） | 纯逻辑，有单测；图片在 `assets/folders/`，账本存 `settings.folder_skins` |
-| `organize.js` | 一键整理：扫描 → 分类规划 | 纯逻辑，有单测 |
 | `mouseState.js` | 全局鼠标状态、Dock 在光标位置的真实 Z 序遮挡检查 | 复用同一个侦察进程，物理像素转 DIP；旧按住热键链路已移除 |
 | `zorder.js` / `windowLayer.js` | 置顶 / 桌面层摆放（SetWindowPos） | 通过一次性 PowerShell |
 | `shellIcons.js` | 快捷方式解析、图标抽取（不带小箭头） | 有缓存 |
@@ -40,6 +39,8 @@ assets/          图标资源：应用图标 + folders/ 下 12 张 Kimicon 文�
 **为什么要依赖注入**：`viz.js` / `preview.js` 需要 `settings`、`dockTargetGeometry()`、
 `winFactory` 这些 main 里的东西。用 `createXxxController({ ... })` 显式传进去，模块自己不
 去摸全局，测试和阅读都不会被隐式依赖绊住。
+
+窗口呈现由 `popupPresentation.js` 管理。主进程保留文件筐浏览会话和文件操作，呈现模块负责协调首帧、关闭超时和请求版本。目录与排序结果先返回列表，页面按可见区域请求 Shell 图标。Dock 上报图标在布局中的位置，`dockmodel.js` 将接合点换算到所属屏幕。`popupMotion.js` 用一条可反向的动画时间线驱动面板变换和透明度。Windows 磨砂由无渲染进程的原生窗口提供。底层只在面板停稳后显示，并在开始收起、换筐或销毁时退出。开合期间由同色的半透明背景过渡。
 
 ## 三、渲染层
 
@@ -54,7 +55,6 @@ assets/          图标资源：应用图标 + folders/ 下 12 张 Kimicon 文�
 | `viz-theme.js` | ↑ | 五套配色 + 深浅色适配（`window.VizTheme`） |
 | `viz-painters.js` | ↑ | 四种画法：柱状/点阵/电平块/曲线（`window.VizPainters`） |
 | `viz-capture.html/.js` | 抓取窗（屏幕外） | 系统音频环回 → FFT → 按频率分组后推给主进程 |
-| `organize.html/.js` | 整理预览 | 分类结果勾选 |
 | `common.css` / `menu.js` / `weather-icons.js` | 共用 | 设计变量、右键菜单、天气图标 |
 
 `viz.html` 里三个脚本的**顺序不能换**：`viz-theme.js` → `viz-painters.js` → `viz.js`，
@@ -82,15 +82,14 @@ assets/          图标资源：应用图标 + folders/ 下 12 张 Kimicon 文�
 
 - `tests/ipc-symmetry.test.js` 扫的是 **`src/main/` 下所有 .js（除 preload.js）**，所以把 IPC
   拆到新模块不会漏检；新增通道照样会被比对。
-- `dockmodel` / `store` / `baskets` / `organize` 这些纯逻辑模块直接 `require` 测。
+- `dockmodel` / `store` / `baskets` 这些纯逻辑模块直接 `require` 测。
 - 主进程里依赖 Electron 的部分不做单测，靠 `node --check`（语法）+ 真机冒烟。
 
 
 ## 六、1.7.0 可靠性与性能边界
 
 - 文件落地管线串行排他创建目标。同盘普通文件使用硬链接后移除源名称；目录和跨盘文件复制、流式 SHA-256 校验后才移除源。符号链接/联接点不走递归复制删除。
-- 整理在源名称移除前保存恢复记录，配置临时文件 fsync 后原子替换；记录保存失败保留源与副本。完成后记录实际文件身份；撤销冲突保留记录供重试。文件系统并非事务，外部程序同时写文件及突然断电仍需用户核对，不声称全盘事务回滚。
-- 主进程统一拒绝重叠的筐文件操作；整理与撤销持有操作锁。异步预览重新获取当前筐，避免旧快照复活已移走的条目。
+- 主进程统一拒绝重叠的筐文件操作。异步预览重新获取当前筐，避免旧快照复活已移走的条目。
 - 原生状态助手分别提供鼠标/前台全屏与 zorder 模式，保留 PowerShell 回退。源码在 src/native，构建脚本在 scripts/build-native.ps1，父进程退出或管道关闭后停止。
 - 常用固定独立保存 pinned，显示层稳定置前，底层 items 手动顺序不变。
 - 低内存模式将图标内存缓存控制在每层 128 项 / 8MB 内，弹窗图标用 IntersectionObserver 请求可视区域附近条目；隐藏弹窗 5 秒、天气卡 3 秒释放。性能面板只计 Electron 进程，完整进程树基准另含原生/PowerShell 助手。

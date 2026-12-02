@@ -2,14 +2,18 @@
 
 const api = window.deskbasket;
 const el = (id) => document.getElementById(id);
+const frame = document.querySelector('.popup-frame');
+const popupMotion = createPopupMotion(frame, document.body);
 
 let view = null;       // 当前视图：{ kind, name, path?, parent?, basketId?, view?, entries, error }
 let homeView = null;   // 初始视图（从筐导航出去后能回来）
 let iconSize = 48;
 // 图标请求 96px 源：150% 缩放下 48px 源是糊的（与 Dock 的预热/缓存键统一）
 const ICON_REQUEST_PX = 96;
+let canLoadIcons = false;
 // 仅为可视区域附近的条目取系统图标，长文件夹不同时发起几百次 Shell 请求。
 const iconObserver = new IntersectionObserver(records => {
+  if (!canLoadIcons) return;
   for (const record of records) {
     if (!record.isIntersecting) continue;
     iconObserver.unobserve(record.target);
@@ -23,7 +27,10 @@ let anchorIndex = -1;        // Shift 连选的起点
 let focusIndex = -1;       // 键盘光标停在哪个格子（roving tabindex：只有它进 Tab 序列，方向键在它之间挪）
 let reorderDrag = null;    // 进行中的拖动换位手势（见底部「弹窗内拖动换位」）
 let suppressClick = false; // 拖动换位松手后的那次 click 是"拖完了"，别当选择处理
+let presentationId = null;
+let sourceKey = null;
 let closeStamp = 0;        // 区分本次开合与之前尚未完成的动画回调
+let closingMotion = null;
 
 function currentEntries() {
   return (view && view.entries) || [];
@@ -104,7 +111,7 @@ function baseName(target) {
 }
 
 // 图标取不到时的兜底：既不留空白，也不让浏览器画「破图」标记
-function fallbackIcon() {
+const FALLBACK_ICON = (() => {
   const full = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">',
     '<path d="M12 4h16l8 8v32a2 2 0 0 1-2 2H12a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" fill="#8d93a5"/>',
@@ -112,7 +119,7 @@ function fallbackIcon() {
     '</svg>'
   ].join('');
   return 'data:image/svg+xml;utf8,' + encodeURIComponent(full);
-}
+})();
 
 // 文件夹外观（Kimicon 图标包，12 张插画 = 6 造型 × 2 版本，见 src/main/folderskins.js）：
 // 主进程按目录分好一款并记进配置，这里只把 id 拼成图片路径。插画本身就是一个文件夹，
@@ -182,27 +189,23 @@ function makeCell(entry, index) {
   if (skinUrl) {
     // 文件夹：直接画图标包里的那款（不用再问 shell 要系统图标，也不用异步补取）
     img.src = skinUrl;
-  } else if (entry.iconUrl) {
-    // 主进程已经把图标算好塞进载荷了：直接画，不用再等一次 IPC 和图片解码
-    img.src = entry.iconUrl;
   } else {
-    // 载荷里没有（算图标超时了）：退回异步取，先用兜底图标垫着
-    img.src = fallbackIcon();
+    img.src = FALLBACK_ICON;
     // 异步补取：拖入文件的那一拍抽取可能临时失败（主进程已改成失败不缓存），
     // 这里失败/为空就隔 2.5 秒再试，最多两轮，图标总会跟上来
     const fillIcon = (attempt) => {
-      if (!cell.isConnected) return;
+      if (!canLoadIcons || !cell.isConnected) return;
       api
         .getIcon(entry.path, ICON_REQUEST_PX)
         .then((dataUrl) => {
-          if (!cell.isConnected) return;
+          if (!canLoadIcons || !cell.isConnected) return;
           if (dataUrl) img.src = dataUrl;
           else if (attempt < 2) setTimeout(() => fillIcon(attempt + 1), 2500);
         })
         .catch(() => {});
     };
     cell.__loadIcon = fillIcon;
-    iconObserver.observe(cell);
+    if (canLoadIcons) iconObserver.observe(cell);
   }
 
   // 图标坐在釉面底板上（宝石玻璃设计）：底板颜色跟文件类型走；
@@ -311,7 +314,7 @@ async function openEntry(entry) {
 
 // 菜单操作需要保持窗口可见。旧内容的请求不能重新显示已收起的窗口。
 async function keepPopupOpen() {
-  return api.popupPresent(homeView?.presentationId).catch(() => false);
+  return api.popupPresent(presentationId).catch(() => false);
 }
 
 let statusHoldUntil = 0;   // 某些提示（如拖出=复制）不想被 2 秒轮询重绘立刻冲掉
@@ -398,7 +401,7 @@ async function moveOutSelection() {
 }
 
 // 行内改名：把格子上的名字换成输入框，Enter 提交、Esc 取消（改的是磁盘上的真名字）。
-// 4.0.2：右键菜单关掉后主进程会补挂一个 220ms 的「失焦就收」，弹窗常在打字途中被收掉，
+// 右键菜单关掉后主进程会恢复失焦检测，改名期间需要让它跳过当前窗口，
 // 输入框随之被判"放弃"，格子又画回「新建文件夹」——所以动手前先把弹窗钉住、露面、聚焦。
 async function startRename(entry, cell) {
   if (api.popupRenameState) await api.popupRenameState(true).catch(() => false);
@@ -487,6 +490,7 @@ function attachRenameEditor(entry, cell) {
 // 弹窗开着时，资源管理器那边删掉/改名/加进来的，2 秒内跟上：取一次筐视图，变了就重画。
 // 主进程取视图时会顺手清掉"文件已不在"的登记。只在筐首页且窗口可见时轮询。
 setInterval(async () => {
+  if (!canLoadIcons || closingMotion) return;
   if (!view || view.kind !== 'basket' || view !== homeView) return;
   if (document.querySelector('input.rename-editor')) return;   // 正在改名，别打断
   if (reorderDrag) return;                                     // 正在拖动换位，别把拖着的格子换掉
@@ -531,10 +535,10 @@ function render(navDirection) {
   const grid = el('grid');
   grid.classList.remove('nav-forward', 'nav-backward');
   iconObserver.disconnect();
-  grid.innerHTML = '';
-
   const entries = view.entries || [];
-  for (let i = 0; i < entries.length; i += 1) grid.append(makeCell(entries[i], i));
+  const cells = document.createDocumentFragment();
+  for (let i = 0; i < entries.length; i += 1) cells.append(makeCell(entries[i], i));
+  grid.replaceChildren(cells);
 
   if (navDirection) playNav(navDirection);
 
@@ -579,7 +583,9 @@ async function reloadHome() {
   // 筐内容被移除后刷新当前视图
   if (!view) return;
   if (view.kind === 'basket') {
-    const fresh = await api.popupReady();
+    const stamp = closeStamp;
+    const fresh = await api.popupRefresh(presentationId);
+    if (stamp !== closeStamp) return;
     if (fresh) {
       homeView = fresh;
       view = fresh;
@@ -683,12 +689,27 @@ el('btnAdd').addEventListener('click', async (event) => {
   else if (picked === 'newfolder') await createFolder();
   else if (picked === 'refresh') await refreshView();
 });
-el('btnClose').addEventListener('click', () => api.popupClose());
+function startClosing() {
+  canLoadIcons = false;
+  iconObserver.disconnect();
+  closingMotion ??= popupMotion.close(motionEnabled());
+  return closingMotion;
+}
+
+function requestClose() {
+  if (presentationId === null || closingMotion) return;
+  startClosing();
+  // 先给出视觉反馈，再把关闭请求交给主进程。主进程回执复用同一段退场。
+  void api.popupClose(presentationId).catch(() => false);
+}
+
+el('btnClose').addEventListener('click', requestClose);
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
-    api.popupClose();
+    requestClose();
     return;
   }
+  if (closingMotion) return;
   // 正在改名时事件不往下走（startRename 里已经 stopPropagation，这里是双保险）
   if (event.target && event.target.tagName === 'INPUT') return;
 
@@ -1325,24 +1346,39 @@ document.addEventListener('mousedown', () => {
 
 // ---------------------------------------------------------------- 拖角调尺寸（#3）
 //
-// 右下角把手：按下记录起点和窗口内容尺寸，移动时按 delta 算新尺寸发给主进程，
-// 主进程 setBounds 后触发 resized → 防抖落盘到 popup_width/height，下次打开就用这个大小。
-
+// 固定住图标接合点，从右上角调整宽高。使用屏幕坐标，窗口本身上移时也不会跳动。
 const grip = el('grip');
 let gripDrag = null;
+let resizeFrame = 0;
+let pendingSize = null;
 
 grip.addEventListener('pointerdown', (event) => {
-  if (!api.resizePopup) return;
+  if (event.button !== 0 || !presentationId) return;
   event.preventDefault();
   event.stopPropagation();
-  gripDrag = { x: event.clientX, y: event.clientY, w: window.innerWidth, h: window.innerHeight };
+  gripDrag = {
+    x: event.screenX,
+    y: event.screenY,
+    width: frame.clientWidth,
+    height: frame.clientHeight
+  };
   grip.setPointerCapture(event.pointerId);
 });
 grip.addEventListener('pointermove', (event) => {
   if (!gripDrag) return;
-  const w = Math.max(260, gripDrag.w + (event.clientX - gripDrag.x));
-  const h = Math.max(200, gripDrag.h + (event.clientY - gripDrag.y));
-  api.resizePopup(w, h);
+  pendingSize = {
+    width: gripDrag.width + event.screenX - gripDrag.x,
+    height: gripDrag.height + gripDrag.y - event.screenY
+  };
+  if (resizeFrame) return;
+  const revision = presentationId;
+  resizeFrame = requestAnimationFrame(async () => {
+    resizeFrame = 0;
+    if (revision !== presentationId) return;
+    const { width, height } = pendingSize;
+    const geometry = await api.resizePopup(revision, width, height).catch(() => null);
+    if (geometry && revision === presentationId) popupMotion.setGeometry(geometry);
+  });
 });
 const endGrip = (event) => {
   if (!gripDrag) return;
@@ -1358,29 +1394,21 @@ grip.addEventListener('pointercancel', endGrip);
 
 // ---------------------------------------------------------------- 启动
 
-// 卡片圆角贴着 Windows 原生窗口圆角画：无边框 acrylic 窗口的可见轮廓是 DWM 裁的，
-// 实测是 8 物理像素且不随 DPI 放大（150% 缩放下仍是 8px）。CSS 里写死 px 会在高 DPI
-// 下差出小半个圆角，两道弧之间的缝露出没染色的 acrylic、原生硬裁剪叠在卡片描边上，
-// 看起来就是"边框小毛刺 / 像叠了好几张贴图"。所以按 devicePixelRatio 换算成物理 8px。
-// （popup.html 的 --card-radius 里有同一段说明，那边是读不到 DPR 时的兜底。）
-function syncCardRadius() {
-  document.documentElement.style.setProperty('--card-radius', `${8 / (window.devicePixelRatio || 1)}px`);
-}
-
 async function showPayload(payload) {
   const stamp = ++closeStamp;
-  const alreadyRendered = Boolean(view);
+  const restart = !view || sourceKey !== payload.sourceKey;
+  presentationId = payload.presentationId;
+  sourceKey = payload.sourceKey;
   view = payload;
   homeView = payload;
+  closingMotion = null;
+  canLoadIcons = false;
   selection = new Set();
   anchorIndex = -1;
   clearReorderDrag();   // 新内容把格子整个换掉了：上一场手势连影子一起清掉
   suppressClick = false;
   iconSize = payload.iconSize || 48;
-  // 磨砂模式的窗口底是一整块系统材质，动画得换个做法（见下面的 CSS）
   document.body.classList.toggle('glass', payload.glass === true);
-  // 每次铺内容都重算一次圆角：窗口可能在别的显示器上被复用（DPR 会变）
-  syncCardRadius();
   // 筐的主色（1.3 启动器式设计）：头部圆点、选中格、拖拽空位/插入线跟 Dock 上的筐色走；
   // dir 视图/颜色缺失时**移掉**这个变量（设空串会让 CSS 的 var() 兜底失效），CSS 侧回落系统蓝
   const accent = payload.kind === 'basket' && typeof payload.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(payload.color)
@@ -1390,36 +1418,30 @@ async function showPayload(payload) {
   else document.documentElement.style.removeProperty('--basket-accent');
   // 主题（#1）与减弱动画（#7）：主进程把结果塞进载荷，这一帧就用对
   document.body.classList.toggle('reduce-motion', payload.reduceMotion === true);
-  // 动画原点落在被点开的 Dock 图标中心
-  if (Number.isFinite(payload.originX)) {
-    document.documentElement.style.setProperty('--origin-x', payload.originX * 100 + '%');
-  }
   render();
   const animate = motionEnabled();
-  if (!animate) document.body.classList.remove('collapsed');
+  popupMotion.prepare(payload.motion, animate, restart);
   const ok = await api.popupPresent(payload.presentationId).catch(() => false);
-  if (!ok || !animate || stamp !== closeStamp) return;
-  const expand = () => {
-    if (stamp === closeStamp) document.body.classList.remove('collapsed');
-  };
-  // 正在收起时直接让 CSS 从当前插值反向。全新内容先让原生窗口呈现初始帧。
-  if (alreadyRendered) expand();
-  else requestAnimationFrame(expand);
+  if (!ok || stamp !== closeStamp || closingMotion) return;
+  await popupMotion.open(animate);
+  if (stamp !== closeStamp || closingMotion) return;
+  canLoadIcons = true;
+  for (const cell of el('grid').children) {
+    if (cell.__loadIcon) iconObserver.observe(cell);
+  }
 }
 
 api.onPopupClosing(async (revision) => {
   const stamp = ++closeStamp;
-  document.body.classList.add('collapsed');
-  // getAnimations 会解析新样式。减弱动画或尚未展开时没有过渡，直接确认。
-  const transitions = document.querySelector('.popup-frame').getAnimations();
-  await Promise.allSettled(transitions.map(animation => animation.finished));
+  presentationId = null;
+  await startClosing();
   if (stamp !== closeStamp) return;
   await api.popupExitFinished(revision).catch(() => false);
   if (stamp !== closeStamp) return;
-  iconObserver.disconnect();
   el('grid').replaceChildren();
   view = null;
   homeView = null;
+  sourceKey = null;
   selection = new Set();
   anchorIndex = -1;
   focusIndex = -1;

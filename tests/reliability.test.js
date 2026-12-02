@@ -6,7 +6,6 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const files = require('../src/main/basketfiles');
-const organize = require('../src/main/organize');
 const store = require('../src/main/store');
 const baskets = require('../src/main/baskets');
 const mouse = require('../src/main/mouseState');
@@ -45,24 +44,10 @@ test('扫描符号链接时失败关闭，不跟随链接删除外部内容',()=
 test('目标目录不可读时失败而不是猜测空位',async t=>{
  const {a,b}=await fixture(t);const src=path.join(a,'a');fs.writeFileSync(src,'a');const out=await files.placeInto(path.join(b,'missing'),src);assert.equal(out.ok,false);assert.equal(fs.existsSync(src),true);
 });
-test('扩展名与关键词合取，第一条规则优先；排除项不移动',()=>{
- const rules=[{extensions:'PDF',keyword:'课程',target:'课程资料'},{extensions:'pdf',target:'所有PDF'}];
- const entries=['课程一.PDF','普通.pdf','临时.tmp','a.txt'].map(name=>({name,path:name}));
- const out=organize.planOrganization(entries,[],{rules,exclude:['*.tmp']});
- assert.equal(out.groups[0].name,'课程资料');assert.equal(out.groups[0].count,1);assert.equal(out.groups[1].name,'所有PDF');assert.equal(out.skipped[0].reason,'excluded');
-});
-test('关键词规则、关闭规则和同目标合并；已有筐复用',()=>{
- const rules=[{keyword:'禁止',target:'禁用',enabled:false},{keyword:'报告',target:'工作'},{extensions:'png',target:'工作'}];
- const out=organize.planOrganization([{name:'报告.docx'},{name:'图.png'}],[{id:'b',name:'工作'}],{rules});
- assert.equal(out.groups.length,1);assert.equal(out.groups[0].basketId,'b');assert.equal(out.groups[0].count,2);
-});
-test('通配排除按文件名匹配，正则字符视为字面量',()=>{
- assert.equal(organize.excludedName('abc.tmp',['*.tmp']),true);assert.equal(organize.excludedName('a[1].txt',['a[1].txt']),true);assert.equal(organize.excludedName('a1.txt',['a[1].txt']),false);assert.equal(organize.excludedName('x.tmp',['?.tmp']),true);
-});
-test('新设置规范化、规则与固定路径跨配置保存保留',()=>{
- const value=store.mergedSettings({low_memory:false,focus_manual:true,focus_fullscreen:false,organize_rules:[{extensions:'*.PDF,docx',target:'学习'}],baskets:[{id:'b',items:['C:\\a.txt'],pinned:['C:\\a.txt']}]});
- assert.equal(value.low_memory,false);assert.equal(value.focus_manual,true);assert.equal(value.focus_fullscreen,false);assert.equal(value.organize_rules[0].extensions,'pdf,docx');assert.equal(value.baskets[0].pinned.length,1);
- const again=store.mergedSettings(JSON.parse(JSON.stringify(value)));assert.deepEqual(again.organize_rules,value.organize_rules);assert.deepEqual(again.baskets[0].pinned,value.baskets[0].pinned);
+test('设置往返保留旧整理记录与固定路径',()=>{
+ const value=store.mergedSettings({low_memory:false,focus_manual:true,focus_fullscreen:false,organize_undo:{moves:[{from:'old',to:'new'}]},baskets:[{id:'b',items:['C:\\a.txt'],pinned:['C:\\a.txt']}]});
+ assert.equal(value.low_memory,false);assert.equal(value.focus_manual,true);assert.equal(value.focus_fullscreen,false);assert.deepEqual(value.organize_undo.moves,[{from:'old',to:'new'}]);assert.equal(value.baskets[0].pinned.length,1);
+ const again=store.mergedSettings(JSON.parse(JSON.stringify(value)));assert.deepEqual(again.organize_undo,value.organize_undo);assert.deepEqual(again.baskets[0].pinned,value.baskets[0].pinned);
 });
 test('固定优先且不改底层顺序，取消固定恢复原顺序',()=>{
  const c=vm.createContext({basketfiles:files});vm.runInContext(source('pinnedEntries'),c);const entries=['a','b','c'].map(path=>({path}));const basket={pinned:['c']};assert.deepEqual(Array.from(c.pinnedEntries(basket,entries),e=>e.path),['c','a','b']);assert.deepEqual(entries.map(e=>e.path),['a','b','c']);assert.deepEqual(Array.from(c.pinnedEntries({pinned:[]},entries),e=>e.path),['a','b','c']);
@@ -103,7 +88,7 @@ test('删除、移出与剪贴板传输保持字符串路径协议',async()=>{
  }
 });
 test('自动专注遵循已知全屏报告，未知状态不错误唤出',()=>{
- let report={known:true,fullscreen:true},hides=0,shows=0;const c=vm.createContext({settings:{focus_manual:false,focus_fullscreen:true},mouseState:{ensureRunning(){},poll:()=>report},showDockWhenReady,showDockWindow:showDockWhenReady,dockWindow:{__dockPaintReady:true,isDestroyed:()=>false,hide:()=>hides++,showInactive:()=>shows++},windowLayer:{handleOf:()=>1},focusActive:false,dockManuallyHidden:false,dockSlideTimer:null,dockLayerRevision:0,popupExternalDrag:false,organizeBusy:false,closeMenuIfOpen(){},hideWeatherCard(){},closeFolderPopup(){},syncDock(){},applyDockLayerMode(){},viz:{applySetting(){}},broadcastState(){}});
+ let report={known:true,fullscreen:true},hides=0,shows=0;const c=vm.createContext({settings:{focus_manual:false,focus_fullscreen:true},mouseState:{ensureRunning(){},poll:()=>report},showDockWhenReady,showDockWindow:showDockWhenReady,dockWindow:{__dockPaintReady:true,isDestroyed:()=>false,hide:()=>hides++,showInactive:()=>shows++},windowLayer:{handleOf:()=>1},focusActive:false,dockManuallyHidden:false,dockSlideTimer:null,dockLayerRevision:0,popupExternalDrag:false,closeMenuIfOpen(){},hideWeatherCard(){},closeFolderPopup(){},syncDock(){},applyDockLayerMode(){},viz:{applySetting(){}},broadcastState(){}});
  vm.runInContext(source('updateFocusMode'),c);c.updateFocusMode();assert.equal(c.focusActive,true);assert.equal(hides,1);report={known:false};c.updateFocusMode();assert.equal(c.focusActive,true);report={known:true,fullscreen:false};c.updateFocusMode();assert.equal(c.focusActive,false);assert.equal(shows,1);
 });
 

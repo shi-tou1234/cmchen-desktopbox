@@ -44,7 +44,6 @@ const zorder = require('./zorder');
 const windowFrame = require('./windowFrame');
 const winFactory = require('./windows');
 const { prepareDockStartup, showDockWhenReady } = require('./dockStartup');
-const organize = require('./organize');
 const autostart = require('./autostart');
 const theme = require('./theme');
 const weatherModel = require('./weather');
@@ -63,22 +62,16 @@ const DOCK_PADDING = 8;
 // 绘制窗本身还有定时器 + backgroundThrottling:false 兜底，这个开关是釜底抽薪。
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 
-// 文件夹弹窗：位置在 Dock 上方；大小由设置 popup_width/height 决定（可在右下角拖着改，见 persistPopupSize）
+// 文件夹弹窗：位置在 Dock 上方；大小由设置 popup_width/height 决定（可在右上角拖着改，见 persistPopupSize）
 const POPUP_EDGE_GAP = 8;    // 弹窗与屏幕左右/上边的最小距离
 const POPUP_DOCK_GAP = 10;   // 弹窗与 Dock 上沿的间距
-// 拖完右下角之后的落盘防抖：拖边时每帧都发 resize，攒一下再写设置
+// 拖动面板上角调整尺寸，结束后防抖落盘。
 const POPUP_RESIZE_SAVE_MS = 350;
-const POPUP_BLUR_CLOSE_MS = 220; // 失焦后多久关（留出"点击 Dock 图标切换"的时间）
-// 失焦这条路要等"失焦之后的报数"才敢下判断（见 schedulePopupBlurClose）：
-// 最多补等这么多拍，等不到就按老行为关，不让正常场景跟着变慢
-const POPUP_BLUR_RECHECK_MAX = 5;
+const POPUP_BLUR_CHECK_MS = 40;
+const POPUP_BLUR_BUDGET_MS = 240;
 // 渲染层报的"拖拽中"多久不更新就作废：拖拽被 Esc 取消之类的情况可能收不到"结束"，
 // 不能让它把弹窗钉在屏幕上
 const POPUP_DRAG_STALE_MS = 30000;
-const POPUP_CLOSE_FALLBACK_MS = 350; // 渲染进程无法确认动画结束时回收窗口
-// 打开/收起的淡入淡出全部由页面自己用 CSS 做（见 popup.html）。
-// **不要用 setOpacity 去淡窗口**：挂系统材质（磨砂）的窗口改不透明度时，
-// 材质底会先闪一下再跟上，开着和关着都能看见"闪一闪"。
 // 鼠标离开自动关：弹窗显示不抢焦点（showInactive），拿不到系统失焦事件，
 // 由主进程轮询鼠标位置——不在弹窗 ∪ Dock 的附近区域连续一段时间就关。
 const POPUP_HOVER_CHECK_MS = 250;
@@ -111,32 +104,39 @@ let tray = null;
 let dockWindow = null;
 let settingsWindow = null;
 let renameWindow = null;       // 改名输入窗（钉在 Dock 上方）
-let organizerWindow = null;    // 一键整理预览窗（1.4.0）
 let renameTarget = null;       // { kind:'basket', id } | { kind:'shortcut', path }
 
 let popupWindow = null;        // 当前文件夹弹窗（收起时隐藏、不销毁，下次复用）
 let popupKey = null;           // 'basket:b1' 或 'dir:C:\\xx'，用于点同一个文件夹时切换关闭
 let popupPayload = null;        // 弹窗渲染层就绪时取走的数据
-let popupGlass = null;         // 这个弹窗窗口是用哪种材质建的（材质建窗时锁定，模式变了只能重建）
 let popupPageReady = false;    // 弹窗页面是否已完成首次加载（复用的前提）
+let popupAnchor = null;
+let popupDockKey = null;
 let popupSource = null;        // { kind, payload }：重新取内容（比如往筐里加了东西）时要用
-let popupHideTimer = null;     // 收起动画放完后的"隐藏"定时器
-let popupRevision = 0;        // 区分同一窗口连续打开、关闭的请求
 let popupIdleTimer = null;     // 隐藏之后闲置太久 → 销毁窗口、把内存还给系统（见 POPUP_IDLE_RELEASE_MS）
-let popupOpenedAt = 0;         // 这次打开是什么时候发起的（量"点击到显示"的耗时）
-let popupPainted = false;      // 页面是否已经画出第一帧（没画出来就显示会闪一下空白材质）
-let popupOpenMode = '';        // '新建窗口' | '复用热窗口'，只用于日志
+const popupPresentation = require('./popupPresentation').createPopupPresentation({
+  currentWindow: () => popupWindow,
+  hasContent: () => Boolean(popupKey),
+  onShow: () => {
+    cancelPopupBlurClose();
+    startPopupAwayWatch();
+  },
+  onHide: () => {
+    setPopupDockKey(null);
+    schedulePopupIdleRelease();
+  },
+  log: message => console.log(message)
+});
 let popupBlurTimer = null;
 let popupHoverTimer = null;    // 鼠标离开自动关的轮询
 let popupExternalDrag = false; // 渲染层报上来的"有东西正拖在弹窗上"（见 popup:drag-state）
 let popupExternalDragAt = 0;   // 上面这条是何时报的（过期作废，见 POPUP_DRAG_STALE_MS）
 let menuOpen = false;          // 自绘右键菜单开着：期间弹窗不许"失焦即关"
-// 行内改名输入框开着：弹窗绝不自动收起。右键菜单关掉后主进程会补挂一个只有 220ms 的
-// "失焦就收"定时器（POP-2），改名输入框常常还没挂上/刚打两个字就被收掉，名字于是原样画回
-// 去——用户看到的就是"改名又变回去了"。见 popup:rename-state。
+// 行内改名输入框开着：弹窗绝不自动收起。菜单关闭会恢复失焦检测，
+// 输入框没挂上或用户还在打字时收窗会丢掉改名。见 popup:rename-state。
 let popupEditorActive = false;
-// 菜单点「重命名」到渲染层真正挂上输入框之间有一段 IPC 往返，而失焦收窗只有 220ms——
-// 实测这段保护来晚一步，弹窗先被收掉了。所以主进程在**菜单点选那一刻**先给它一段
+// 菜单点「重命名」到渲染层真正挂上输入框之间有一段 IPC 往返，
+// 所以主进程在菜单点选时先给它一段
 // 宽限（渲染层 popup:rename-state(true) 会接管，结束时清掉；没接管也会自动过期）。
 let popupEditorPendingUntil = 0;
 const POPUP_EDITOR_PENDING_MS = 4000;
@@ -246,7 +246,7 @@ function guardHandle(channel, handler, fallback = null) {
       console.log(`[ipc] 拒绝非本应用窗口调用 ${channel}（${pageTag(event)}）`);
       return typeof fallback === 'function' ? fallback() : fallback;
     }
-    if ((organizeBusy || basketAddActive || fileMutationBusy) && BASKET_MUTATIONS.has(channel)) throw new Error('文件操作进行中，请稍候再试');
+    if ((basketAddActive || fileMutationBusy) && BASKET_MUTATIONS.has(channel)) throw new Error('文件操作进行中，请稍候再试');
     if (!BASKET_MUTATIONS.has(channel)) return handler(event, ...args);
     fileMutationBusy = true;
     try { return Promise.resolve(handler(event, ...args)).finally(() => { fileMutationBusy = false; }); }
@@ -476,10 +476,9 @@ function addPathsToBasket(basket, paths, tag, options = {}) {
   basketAddQueue = work.catch(() => {});
   return work;
 }
-async function addPathsToBasketNow(basket, paths, tag, { mode, onTransfer, onPrepared } = {}) {
+async function addPathsToBasketNow(basket, paths, tag, { mode } = {}) {
   const list = (paths || []).filter(Boolean);
   const failed = [];
-  const transfers = [];
   const notes = [];
   let next = basket;
   let added = 0;
@@ -503,7 +502,7 @@ async function addPathsToBasketNow(basket, paths, tag, { mode, onTransfer, onPre
     }
   }
 
-  if (!dir && list.length) return { added: 0, total: basket.items.length, moved: 0, copied: 0, transfers, failed: list.map(item => ({ name: path.basename(item), reason: note || '筐目录不可用，文件未移动' })), note };
+  if (!dir && list.length) return { added: 0, total: basket.items.length, moved: 0, copied: 0, failed: list.map(item => ({ name: path.basename(item), reason: note || '筐目录不可用，文件未移动' })), note };
   const protect = protectedKeysFor(basket.id);
   for (const item of list) {
     let target = item;
@@ -519,15 +518,11 @@ async function addPathsToBasketNow(basket, paths, tag, { mode, onTransfer, onPre
         // 剪贴板粘贴会显式给 mode（剪切=移动、复制=复制），但保护规则两种模式都生效。
         let useMode = mode || 'move';
         if (useMode === 'move' && protect.has(basketfiles.keyOf(item))) useMode = 'copy';
-        const result = await basketfiles.placeInto(dir, item, { mode: useMode, onPrepared });
+        const result = await basketfiles.placeInto(dir, item, { mode: useMode });
         if (result.ok) {
           if (result.action === 'move') moved += 1;
           else copied += 1;
           target = result.dest;
-          const stat = fs.statSync(result.dest);
-          const transfer = { from: item, to: result.dest, moved: result.action === 'move', identity: { size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino } };
-          transfers.push(transfer);
-          if (onTransfer) onTransfer(transfer);
           if (result.note) notes.push({ name: path.basename(item), reason: result.note });
           if (result.note) console.log(`[basket] ${result.note}：${item}`);
         } else {
@@ -554,7 +549,7 @@ async function addPathsToBasketNow(basket, paths, tag, { mode, onTransfer, onPre
   }
   syncDock();
   prewarmBasketIcons();
-  return { added, total: saved.items.length, moved, copied, failed, note, notes, dir: saved.dir, transfers };
+  return { added, total: saved.items.length, moved, copied, failed, note, notes, dir: saved.dir };
 }
 
 // 老条目归位：把筐里还引用着外部路径的条目搬进筐目录。
@@ -2185,65 +2180,6 @@ function prewarmBasketIcons() {
   if (jobs.length) Promise.all(jobs).catch(() => {});
 }
 
-// 目录内导航短暂复用图标缓存。弹窗首次展开由页面按可见区域异步取图标。
-const POPUP_NAVIGATE_ICON_WAIT_MS = 120;
-const POPUP_ICON_BATCH_SIZE = 21;
-
-async function withEntryIcons(payload, waitMs) {
-  const entries = (payload && payload.entries) || [];
-  if (!entries.length) return payload;
-  const size = payload.iconSize || settings.icon_size;
-  const awaited = entries.slice(0, POPUP_ICON_BATCH_SIZE);
-  for (const entry of (settings.low_memory ? [] : entries.slice(POPUP_ICON_BATCH_SIZE))) {
-    if (entry.folderSkin) continue;   // 文件夹画图标包，不用问 shell（省一次抽取）
-    shellIcons.iconDataUrl(entry.path, size).catch(() => {});
-  }
-  const jobs = awaited.map((entry) =>
-    entry.folderSkin
-      ? Promise.resolve([entry.path, ''])
-      : shellIcons.iconDataUrl(entry.path, size).then(
-        (url) => [entry.path, url || ''],
-        () => [entry.path, '']
-      )
-  );
-  const icons = await Promise.race([
-    Promise.all(jobs).then((pairs) => new Map(pairs)),
-    new Promise((resolve) => setTimeout(() => resolve(null), waitMs))
-  ]);
-  if (!icons) return payload;
-  return {
-    ...payload,
-    entries: entries.map((entry, index) =>
-      index < POPUP_ICON_BATCH_SIZE
-        ? { ...entry, iconUrl: icons.get(entry.path) || '' }
-        : entry
-    )
-  };
-}
-
-// 后台预热的分拍大小：对齐 shellIcons 一个 PowerShell 进程的批量（那边 BATCH_SIZE=64，
-// 未导出，这里写死同值）——一拍登记一批，批与批之间让出事件循环
-const WARM_CHUNK_SIZE = 64;
-
-// 目录图标后台预热（AN-2）：**等 IPC 返回之后**再跑（setImmediate），按批分拍登记；
-// shellIcons 自带 30ms 防抖的批量队列会把登记合并成一次 PowerShell 调用。
-// 原来是同步逐个探测（.lnk 的 statSync+readFileSync）堵在 handler 里，拖慢 navigate 的返回。
-function warmEntryIcons(entries, size) {
-  const chunks = filebrowse.chunked(entries || [], WARM_CHUNK_SIZE);
-  let index = 0;
-  const step = () => {
-    const chunk = chunks[index];
-    if (!chunk) return;
-    index += 1;
-    for (const entry of chunk) {
-      if (entry.folderSkin) continue;   // 同上：文件夹不用抽系统图标
-      shellIcons.iconDataUrl(entry.path, size).catch(() => {});
-    }
-    if (index < chunks.length) setImmediate(step);
-  };
-  setImmediate(step);
-}
-
 function syncDock() {
   if (focusActive) return;
   if (!settings.dock_enabled) {
@@ -2361,7 +2297,7 @@ function updateFocusMode() {
     if (dockSlideTimer) { clearInterval(dockSlideTimer); dockSlideTimer = null; }
     dockLayerRevision++;
     closeMenuIfOpen(); hideWeatherCard();
-    if (!popupExternalDrag && !organizeBusy) closeFolderPopup('专注模式');
+    if (!popupExternalDrag) closeFolderPopup('专注模式');
     if (dockWindow && !dockWindow.isDestroyed()) dockWindow.hide();
   } else {
     syncDock();
@@ -2372,13 +2308,6 @@ function updateFocusMode() {
   broadcastState();
 }
 
-// ------------------------------------------------------------------ 一键整理桌面（1.4.0）
-//
-// 桌面乱成一锅粥时的一键收拾：扫描收录来源目录（默认桌面）→ 按扩展名分类（organize.js，
-// 纯逻辑、有单测）→ 预览窗让用户确认 → 执行（按类建筐，文件真的搬进筐文件夹，走
-// addPathsToBasket 的既有管线：保护集/跨卷回退/登记持久化全复用）→ 记录搬家清单，支持一键撤销。
-// 执行前**重新规划**一次：预览窗开着的时候桌面可能又变了，一切以执行那一刻的盘面为准。
-
 function pathExists(p) {
   try {
     fs.statSync(p);
@@ -2387,211 +2316,6 @@ function pathExists(p) {
     return false;
   }
 }
-
-// 扫描可整理的文件：桌面上的文件夹保持原位、点开头文件和 desktop.ini 跳过、
-// 已经是 Dock 条目/别的筐成员的跳过（动了会弄坏那边的登记）。
-function scanOrganizable() {
-  // **扫真实桌面**（shell 桌面），不是「收录来源目录」——后者可能被指到 E:\快捷方式
-  // 之类的集中文件夹，那里面的快捷方式早已在 Dock 上，不该被当成桌面文件再整一遍
-  const root = app.getPath('desktop');
-  let dirents = [];
-  try {
-    dirents = fs.readdirSync(root, { withFileTypes: true });
-  } catch (error) {
-    return { root, entries: [], error: basketfiles.errorText(error) };
-  }
-  const registered = protectedKeysFor('');
-  const entries = [];
-  for (const dirent of dirents) {
-    const name = dirent.name;
-    if (name.startsWith('.')) continue;                        // .accelerate 这类点文件
-    if (name.toLowerCase() === 'desktop.ini') continue;
-    const full = path.join(root, name);
-    let stat = null;
-    try {
-      stat = fs.statSync(full);
-    } catch (error) {
-      entries.push({ path: full, name, missing: true, reason: basketfiles.errorText(error) });
-      continue;
-    }
-    if (!stat.isFile()) { entries.push({ path: full, name, isDir: true }); continue; }
-    entries.push({
-      path: full,
-      name,
-      isDir: false,
-      missing: false,
-      registered: registered.has(basketfiles.keyOf(full)),
-      hidden: false
-    });
-  }
-  return { root, entries, error: '' };
-}
-
-// 规划 + 载荷瘦身：每组最多带 24 个文件名（再多弹窗也装不下，用「等 N 个」示意）；
-// 新建筐的展示色这里先分配好（执行时原色落地），预览窗里色点 = 到时候 Dock 上的颜色
-function planFromScan({ full = false } = {}) {
-  const scan = scanOrganizable();
-  if (scan.error) return { root: scan.root, groups: [], skipped: [], error: scan.error };
-  const takenColors = new Set(settings.baskets.map((b) => b.color).filter(Boolean));
-  const plan = organize.planOrganization(scan.entries, settings.baskets, { rules: settings.organize_rules, exclude: settings.organize_exclude });
-  const groups = plan.groups.map((group) => {
-    let color = '';
-    if (group.action === 'create') {
-      color = basketModel.assignColor('organize:' + group.id, takenColors);
-      takenColors.add(color);
-    } else {
-      const existing = findBasket(group.basketId);
-      color = existing ? existing.color : '';
-      group.basketName = existing ? existing.name : group.name;
-    }
-    return {
-      id: group.id,
-      name: group.name,
-      count: group.count,
-      color,
-      action: group.action,
-      basketId: group.basketId,
-      items: (full ? group.items : group.items.slice(0, 24)).map((item) => ({ path: item.path, name: item.name })),
-      more: full ? 0 : Math.max(0, group.items.length - 24)
-    };
-  });
-  const skipped = plan.skipped.slice(0, 30).map((item) => ({ name: item.name, reason: item.reason }));
-  return { root: scan.root, groups, skipped, error: '' };
-}
-
-function openOrganizerWindow() {
-  if (organizerWindow && !organizerWindow.isDestroyed()) {
-    organizerWindow.show();
-    organizerWindow.focus();
-    return true;
-  }
-  const area = screen.getPrimaryDisplay().workArea;
-  const width = 560;
-  const height = 640;
-  organizerWindow = winFactory.createRenameWindow({
-    width,
-    height,
-    x: Math.round(area.x + (area.width - width) / 2),
-    y: Math.round(area.y + (area.height - height) / 2),
-    glass: false,
-    title: `${APP_NAME} 一键整理`
-  });
-  attachDiagnostics(organizerWindow, 'organize');
-  winFactory.loadPage(organizerWindow, 'organize.html');
-  const win = organizerWindow;
-  win.once('ready-to-show', () => {
-    if (win.isDestroyed()) return;
-    win.show();
-    win.focus();
-  });
-  win.on('closed', () => {
-    if (organizerWindow === win) organizerWindow = null;
-  });
-  return true;
-}
-
-guardHandle('window:organize', () => {
-  closeMenuIfOpen();
-  return openOrganizerWindow();
-});
-
-let organizeBusy = false;
-let organizerPreview = null;
-function organizerPlan() {
-  const plan = planFromScan({ full: true });
-  organizerPreview = new Map(plan.groups.map(g => [g.id, new Set(g.items.map(i => basketfiles.keyOf(i.path)))]));
-  return { ...plan, undoable: Boolean(settings.organize_undo?.moves?.length), busy: organizeBusy, rules: settings.organize_rules, exclude: settings.organize_exclude };
-}
-guardHandle('organize:plan', () => organizerPlan());
-guardHandle('organize:rules', (_event, { rules, exclude } = {}) => {
-  if (organizeBusy) throw new Error('整理期间不能修改规则');
-  settings = store.mergedSettings({ ...settings, organize_rules: rules, organize_exclude: exclude });
-  persist();
-  return organizerPlan();
-});
-
-guardHandle('organize:execute', async (_event, { groups } = {}) => {
-  if (organizeBusy || basketAddActive || fileMutationBusy) throw new Error('文件操作进行中，请稍候');
-  if (settings.organize_undo?.moves?.length) throw new Error('上次整理仍有可撤销记录，请先撤销或确认结束上次记录');
-  organizeBusy = true;
-  try {
-  const wanted = new Map((groups || []).map((group) => [group.id, group]));
-  const fresh = planFromScan({ full: true });
-  if (fresh.error) throw new Error(fresh.error);
-  const results = [];
-  const undoMoves = [];
-  for (const group of fresh.groups) {
-    if (!wanted.has(group.id)) continue;                       // 用户在预览里取消了的类
-    const accepted = organizerPreview?.get(group.id);
-    const origins = group.items.filter(item => accepted?.has(basketfiles.keyOf(item.path))).map(item => item.path);
-    if (!origins.length) continue;
-    let basket = group.action === 'reuse' ? findBasket(group.basketId) : settings.baskets.find(b => b.name === group.name);
-    if (!basket) {
-      const created = basketModel.createBasket(settings.baskets, group.name);
-      settings.baskets = created.baskets;
-      basket = created.basket;
-      if (group.color && basketModel.isValidColor(group.color)) basket.color = group.color;
-    }
-    const outcome = await addPathsToBasket(basket, origins, '一键整理', { onPrepared: transfer => {
-      const stat = fs.statSync(transfer.to);
-      undoMoves.push({ ...transfer, moved: true, prepared: true, identity: { size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino } });
-      settings.organize_undo = { at: new Date().toISOString(), moves: [...undoMoves] };
-      persist();
-    }, onTransfer: transfer => {
-      const index = undoMoves.findIndex(item => basketfiles.samePath(item.to, transfer.to));
-      if (index >= 0) undoMoves.splice(index, 1);
-      if (transfer.moved) undoMoves.push(transfer);
-      settings.organize_undo = { at: new Date().toISOString(), moves: [...undoMoves] };
-      persist();
-    } });
-    if (undoMoves.length) {
-      settings.organize_undo = { at: new Date().toISOString(), moves: [...undoMoves] };
-      persist();
-    }
-    results.push({ id: group.id, name: group.name, basketId: basket.id, ...outcome });
-  }
-  settings.organize_undo = undoMoves.length ? { at: new Date().toISOString(), moves: undoMoves } : null;
-  persist();
-  syncDock();
-  return { results, undoable: undoMoves.some((m) => m.moved) };
-  } finally { organizeBusy = false; }
-});
-
-guardHandle('organize:forget-undo', () => {
-  if (organizeBusy) throw new Error('操作进行中');
-  settings.organize_undo = null; persist(); return true;
-});
-guardHandle('organize:undo', async () => {
-  if (organizeBusy || basketAddActive || fileMutationBusy) throw new Error('文件操作进行中，请稍候');
-  organizeBusy = true;
-  try {
-    const record = settings.organize_undo;
-    if (!record?.moves?.length) return { done: 0, skipped: 0, remaining: 0, failed: [] };
-    let done = 0;
-    const failed = [];
-    for (const move of [...record.moves]) {
-      if (move.moved === false) continue;
-      let error = '';
-      if (!pathExists(move.to)) error = '整理后的文件已不存在；若上次撤销被中断，请核对原位置后结束记录';
-      else if (pathExists(move.from)) error = '原位置已被占用，未覆盖';
-      else if (move.identity && (() => { try { const stat = fs.statSync(move.to); return stat.ino !== move.identity.ino || stat.size !== move.identity.size || Math.abs(stat.mtimeMs - move.identity.mtimeMs) > 1; } catch (_) { return true; } })()) error = '整理后的文件已被修改或替换，请手动处理';
-      else {
-        const result = await basketfiles.placeInto(path.dirname(move.from), move.to, { mode: 'move', exactName: path.basename(move.from) });
-        if (!result.ok || result.action !== 'move') error = result.error || result.note || '未完成移动，原件保留';
-      }
-      if (error) { failed.push({ name: path.basename(move.from), reason: error }); continue; }
-      done++;
-      for (const basket of settings.baskets) {
-        if ((basket.items || []).some(item => basketfiles.samePath(item, move.to))) replaceBasket(basketModel.removeItem(basket, move.to));
-      }
-      record.moves = record.moves.filter(item => item !== move);
-      settings.organize_undo = record.moves.length ? record : null;
-      persist();
-    }
-    syncDock();
-    return { done, skipped: failed.length, remaining: record.moves.length, failed };
-  } finally { organizeBusy = false; }
-});
 
 // ------------------------------------------------------------------ QuickLook 空格预览（1.4.0）
 //
@@ -2683,7 +2407,7 @@ function popupDataFor(kind, payload = {}) {
   return null;
 }
 
-// 重新取一份当前弹窗的内容：往筐里加了东西之后，页面会用 popupReady 再来要一次数据
+// 重新取一份当前弹窗的内容：往筐里加了东西之后，页面会用 popup:refresh 重新读数据
 function rebuildPopupPayload() {
   if (!popupSource || !popupPayload) return popupPayload;
   const fresh = popupDataFor(popupSource.kind, popupSource.payload);
@@ -2820,15 +2544,6 @@ function dockTargetAllowed(target) {
 // reason 只进日志：自动收弹窗的路有好几条（鼠标离开、Dock 收起、失焦），
 // 出问题时日志里要能看出是哪条收的
 let popupPinned = false;   // 拖入/拖出发生后置 true：弹窗不再自动关，只认 ✕/Esc/再点一次/换内容
-function finishPopupClose(win, revision) {
-  if (!win || win !== popupWindow || win.isDestroyed() || popupKey || revision !== popupRevision) return false;
-  clearTimeout(popupHideTimer);
-  popupHideTimer = null;
-  win.hide();
-  schedulePopupIdleRelease();
-  return true;
-}
-
 function closeFolderPopup(reason = '?') {
   // 拖入/拖出之后用户要求弹窗保持开着——四条自动收起的路（失焦/离开/Dock 收起/热键）
   // 全部让路；显式的关闭（✕/Esc/再点一次/打开别的筐）照旧
@@ -2837,7 +2552,6 @@ function closeFolderPopup(reason = '?') {
     return;
   }
   if (!popupKey) return;
-  const revision = ++popupRevision;
   console.log(`[popup] 收起（${reason}）`);
   popupPinned = false;
   popupEditorActive = false;          // 显式关闭（✕/Esc/换内容）：输入框没了，状态别留着
@@ -2850,18 +2564,7 @@ function closeFolderPopup(reason = '?') {
   popupPayload = null;
   popupKey = null;
   resetPopupBrowseSession();   // 会话结束：归属白名单的动态部分清掉（SEC-2）
-  if (reason === '换内容' || !popupWindow || popupWindow.isDestroyed()) return;
-  const win = popupWindow;
-  if (!win.isVisible()) {
-    finishPopupClose(win, revision);
-    return;
-  }
-  popupHideTimer = setTimeout(() => finishPopupClose(win, revision), POPUP_CLOSE_FALLBACK_MS);
-  try {
-    win.webContents.send('popup:closing', revision);
-  } catch (_) {
-    finishPopupClose(win, revision);
-  }
+  if (reason !== '换内容') popupPresentation.close(popupWindow);
 }
 
 // 空闲释放：藏起来很久没人用就把窗口销毁（渲染进程跟着退，内存立刻还给系统）。
@@ -2880,7 +2583,7 @@ function schedulePopupIdleRelease() {
     popupIdleTimer = null;
     const win = popupWindow;
     if (!win || win.isDestroyed()) return;
-    if (win.isVisible() || popupPinned || popupEditorProtected() || popupExternalDrag || menuOpen) return;
+    if (win.isVisible() || popupKey || popupPinned || popupEditorProtected() || popupExternalDrag || menuOpen) return;
     console.log('[popup] 空闲释放：销毁隐藏的弹窗窗口（回收内存）');
     // 先把账本清干净再 destroy：closed 处理里的 if (popupWindow === win) 这时已经对不上，
     // 不能再指望它来重置状态
@@ -2888,7 +2591,7 @@ function schedulePopupIdleRelease() {
     popupKey = null;
     popupPayload = null;
     popupSource = null;
-    popupGlass = null;
+    popupAnchor = null;
     popupPageReady = false;
     try {
       win.destroy();
@@ -2926,12 +2629,12 @@ function popupPointerNear() {
 //   · 光标还在弹窗附近：用户没走；
 //   · 光标停在桌面上：多半正走去抓一个文件（这一条只用于 Dock 收起的连带关闭，
 //     弹窗自己的离开判定给它的是"长预算"而不是"豁免"，见 startPopupAwayWatch）。
-function popupAutoCloseBlocked(includeDesktop = true) {
+function popupAutoCloseBlocked() {
   if (popupEditorProtected()) return true;   // 行内改名中：鼠标/焦点怎么动都不收窗
   if (popupPointerNear()) return true;
   const mouse = mouseState.poll();
   if (mouse.held || popupDragActive()) return true;
-  return includeDesktop ? mouse.overDesktop : false;
+  return mouse.overDesktop;
 }
 
 // 渲染层说"有东西拖在弹窗上"（dragover 起、拖出去或放下止）。带过期时间：
@@ -2964,61 +2667,49 @@ function startPopupAwayWatch() {
   }, POPUP_HOVER_CHECK_MS);
 }
 
-// 失焦自动关：点了别的窗口/桌面之后 220ms 关掉（留出"点 Dock 图标切换"的时间）。
-// 三条让路规则都是真机拖拽时踩出来的：
-//   · 光标还在弹窗附近 → 用户没走（刚把文件拖进来松手时，窗口是失焦的，别把战果收掉）；
-//   · 鼠标键按着 / 拖拽还没结束 → 收窗口等于撤掉落点；
-//   · 判据必须是"失焦之后"产生的那份报数 —— PowerShell 每 125ms 报一次，按下那一拍的报数
-//     往往还是按之前的，拿旧报数判"没在拖拽"就会把刚抓起的文件连着窗口一起收掉
-//     （真机复现：倒计时被正确冻结了，窗口却还是被失焦这条路关掉）。
-//     等到一份新报数再决定；一直等不到（比如这台机器上根本没起侦察进程）就按老行为关。
-function schedulePopupBlurClose(blurredAt = Date.now(), rechecks = 0) {
+// 失焦后读到新的松键状态即可收起。短按可能跨一个采样周期，给它一次松键机会；
+// 持续按住或真实拖拽时保留落点，鼠标状态不可用时只等待有限时间。
+function schedulePopupBlurClose(blurredAt = Date.now()) {
   clearTimeout(popupBlurTimer);
   popupBlurTimer = setTimeout(() => {
     popupBlurTimer = null;
-    if (!popupWindow || popupWindow.isDestroyed()) return;
+    if (!popupWindow || popupWindow.isDestroyed() || !popupKey || popupPinned) return;
     if (menuOpen) return;                 // 菜单正开着：弹窗的失焦不该收窗
-    if (popupEditorProtected()) return;   // 改名输入框（含即将挂上）不许被这个 220ms 定时器收窗
+    if (popupEditorProtected()) return;
     // QuickLook 预览窗（1.4.0）开着时弹窗钉住：预览盖在网格上，关预览回到弹窗
     if (preview.isOpen()) return;
-    // 注意不含"光标在桌面上"：点桌面关掉弹窗是用户明确的意思，这里不该豁免
-    if (popupAutoCloseBlocked(false)) return;
+    if (popupPointerNear() || popupDragActive()) return;
     const mouse = mouseState.poll();
-    if (mouse.active && mouse.at < blurredAt && rechecks < POPUP_BLUR_RECHECK_MAX) {
-      schedulePopupBlurClose(blurredAt, rechecks + 1);
+    if (mouse.active && (!mouse.known || mouse.at < blurredAt || mouse.held) &&
+        Date.now() - blurredAt < POPUP_BLUR_BUDGET_MS) {
+      schedulePopupBlurClose(blurredAt);
       return;
     }
+    if (mouse.held) return;
     closeFolderPopup('blur');
-  }, POPUP_BLUR_CLOSE_MS);
+  }, POPUP_BLUR_CHECK_MS);
 }
 
-// 弹窗尺寸持久化（#3）：用户拖右下角改大小 → 防抖落盘到 popup_width/height。
-// 主进程自己 setBounds（锚位、复用换尺寸）不算用户操作：用一次性标志跳过，
-// 而且落盘前比对当前值，漏网的程序性 resize 也只会写成和设置一样的值。
-let popupProgrammaticResize = false;
+function setPopupDockKey(key) {
+  if (popupDockKey === key) return;
+  popupDockKey = key;
+  if (dockWindow && !dockWindow.isDestroyed()) dockWindow.webContents.send('dock:folder-active', key);
+}
+
+function layoutFolderPopup(size, left) {
+  const { area, dock, rowTop, anchor } = popupAnchor;
+  return dockmodel.folderPopupLayout(area, dock, rowTop, anchor, size, POPUP_EDGE_GAP, left);
+}
+
+// 只在用户拖动时保存面板尺寸，显示器夹出的临时尺寸不写回偏好。
 let popupResizeSaveTimer = null;
-
-function setPopupBounds(win, rect) {
-  popupProgrammaticResize = true;
-  win.setBounds(rect);
-  setTimeout(() => {
-    popupProgrammaticResize = false;
-  }, 120);
-}
-
-function onPopupResized() {
-  if (popupProgrammaticResize) return;
-  if (!popupWindow || popupWindow.isDestroyed()) return;
-  const [width, height] = popupWindow.getContentSize();
-  if (width === settings.popup_width && height === settings.popup_height) return;
+function persistPopupSize(width, height) {
   clearTimeout(popupResizeSaveTimer);
   popupResizeSaveTimer = setTimeout(() => {
-    if (!popupWindow || popupWindow.isDestroyed()) return;
-    const [w, h] = popupWindow.getContentSize();
-    settings.popup_width = w;
-    settings.popup_height = h;
-    persist();   // mergedSettings 会夹到合法范围，广播让设置面板与下次开窗都用新尺寸
-    console.log(`[popup] 尺寸记住为 ${w}×${h}`);
+    if (width === settings.popup_width && height === settings.popup_height) return;
+    settings.popup_width = width;
+    settings.popup_height = height;
+    persist();
   }, POPUP_RESIZE_SAVE_MS);
 }
 
@@ -3027,8 +2718,7 @@ function cancelPopupBlurClose() {
   popupBlurTimer = null;
 }
 
-// anchor: { centerX } —— Dock 窗口坐标里的图标中心 x（主进程换算到屏幕坐标）
-async function openFolderPopup(kind, payload, anchorXInDock) {
+function openFolderPopup(kind, payload, anchor, dockKey) {
   const t0 = Date.now();
   const data = popupDataFor(kind, payload);
   if (!data) return null;
@@ -3036,99 +2726,71 @@ async function openFolderPopup(kind, payload, anchorXInDock) {
   mouseState.ensureRunning();
   popupExternalDrag = false;
 
-  // 结束旧内容的浏览会话；热窗口可以直接呈现新的内容。
+  const previousKey = popupKey;
+  const previousDockKey = popupDockKey;
   closeFolderPopup('换内容');
   clearPopupIdleRelease();
-  clearTimeout(popupHideTimer);
-  popupHideTimer = null;
 
-  const dockBounds = dockWindow && !dockWindow.isDestroyed() ? dockWindow.getContentBounds() : null;
-  // 弹窗贴图标行上沿：窗口顶部那条是放大余量的空白带，拿窗口上沿当地锚会跟着余量飘高（U-1 连带）
-  const anchorBounds = dockBounds
-    ? dockmodel.dockContentBounds(dockBounds, settings.dock_icon_size, settings.dock_magnify)
-    : null;
-  const display = activeDisplay();
-  const popupSize = { width: settings.popup_width, height: settings.popup_height };
-  const rect = dockmodel.popupGeometry(
-    display.workArea,
-    anchorBounds,
-    anchorXInDock || 0,
-    popupSize,
-    POPUP_EDGE_GAP,
-    POPUP_DOCK_GAP
-  );
+  const dock = dockWindow && !dockWindow.isDestroyed() ? dockWindow.getContentBounds() : null;
+  const display = dock ? screen.getDisplayMatching(dock) : activeDisplay();
+  const iconSize = settings.dock_icon_size;
+  const rowTop = dockmodel.dockContentBounds(dock, iconSize, settings.dock_magnify)?.y;
+  popupAnchor = { area: display.workArea, dock, rowTop, anchor };
+  const { bounds, motion } = layoutFolderPopup({ width: settings.popup_width, height: settings.popup_height });
+  const glass = winFactory.glassEnabled(settings);
 
   popupKey = popupKeyFor(kind, payload);
   popupSource = { kind, payload };
   // 归属会话重新起算（SEC-2）：dir 弹窗从根目录起；筐弹窗从空开始
   // （筐首页的条目靠静态归属，点进目录那一步由 canEnterPopupDir 的静态分支放行）
   resetPopupBrowseSession(kind === 'dir' ? payload.path : '');
-  // 动画原点：被点开的 Dock 图标中心在弹窗里的横向比例（配合底边原点 = 从图标抽出来）
-  const anchorScreenX = (dockBounds ? dockBounds.x : rect.x + rect.width / 2) + (anchorXInDock || 0);
-  const originX = Math.max(0, Math.min(1, (anchorScreenX - rect.x) / rect.width));
   popupPayload = {
     ...data,
-    presentationId: ++popupRevision,
-    originX,
+    presentationId: popupPresentation.begin(t0),
+    sourceKey: popupKey,
+    motion,
     iconSize: settings.icon_size,
-    // 页面按这个挑动画：磨砂模式窗口底是整块材质，内容不能缩得太小（见 popup.html）
-    glass: winFactory.glassEnabled(settings),
-    // 减弱动画开关塞进载荷：弹窗打开这一帧就要用，不等 state:changed（popup.js:562 在读）。
-    // 原来这里还有 theme: resolvedTheme——grep 过渲染层零读者（配色走 prefers-color-scheme），
-    // 随 state 载荷一并删掉（PE-7）。
+    glass,
     reduceMotion: Boolean(settings.reduce_motion)
   };
+  setPopupDockKey(motion.attached ? dockKey : null);
 
   // 复用上一个热窗口：渲染进程、页面、图片解码缓存都是现成的，展开动画从第一帧就顺。
-  // 只有材质变了（完全透明 ⇄ 磨砂，材质建窗时锁定）或页面没就绪时才重建。
-  const glass = winFactory.glassEnabled(settings);
-  if (popupWindow && !popupWindow.isDestroyed() && popupPageReady && popupGlass === glass) {
+  // 页面尚在加载时也复用窗口，等它就绪后再取最新载荷。
+  if (popupWindow && !popupWindow.isDestroyed()) {
     const win = popupWindow;
-    win.setTitle(`${APP_NAME} · ${data.name}`);
-    setPopupBounds(win, rect);
-    popupOpenedAt = t0;
-    popupOpenMode = '复用热窗口';
-    win.webContents.send('popup:data', popupPayload);
+    if (win.isVisible() && (previousDockKey !== popupDockKey || (previousKey && previousKey !== popupKey))) {
+      // 换筐先隐藏旧内容，避免它在新图标上短暂闪现。同一筐快速反开则保留当前动画位置。
+      win.hide();
+    }
+    const title = `${APP_NAME} · ${data.name}`;
+    if (win.getTitle() !== title) win.setTitle(title);
+    popupPresentation.position(win, bounds);
+    if (popupPageReady) win.webContents.send('popup:data', popupPayload);
     return win;
   }
 
-  // 需要重建（材质变了，或页面没就绪）：先把旧的收掉，别留一个隐形的窗口在后台
-  if (popupWindow && !popupWindow.isDestroyed()) {
-    clearTimeout(popupHideTimer);
-    popupHideTimer = null;
-    const old = popupWindow;
-    popupWindow = null;
-    old.destroy();
-  }
-
   const win = winFactory.createPopupWindow({
-    ...rect,
-    // 跟随「磨砂模式」：完全透明就全透，磨砂就挂系统材质
-    glass,
+    ...bounds,
     title: `${APP_NAME} · ${data.name}`
   });
   attachDiagnostics(win, 'popup');
   popupWindow = win;
-  popupGlass = glass;
   popupPageReady = false;
-  popupPainted = false;
-  win.once('ready-to-show', () => {
-    popupPainted = true;
-  });
-  popupOpenedAt = t0;
-  popupOpenMode = '新建窗口';
+  popupPresentation.track(win, bounds);
   win.on('closed', () => {
     if (popupWindow === win) {
       popupWindow = null;
       popupPayload = null;
       popupKey = null;
       popupSource = null;
-      popupGlass = null;
+      popupAnchor = null;
+      setPopupDockKey(null);
       popupPageReady = false;
     }
   });
   win.on('blur', () => {
-    if (popupWindow !== win) return;
+    if (popupWindow !== win || !win.isVisible()) return;
     // 自绘菜单弹着的这一小段时间、以及改名输入框（含刚点完菜单还没挂上的空档）不算"失焦"
     if (menuOpen || popupEditorProtected()) return;
     schedulePopupBlurClose();
@@ -3136,17 +2798,11 @@ async function openFolderPopup(kind, payload, anchorXInDock) {
   win.on('focus', () => {
     if (popupWindow === win) cancelPopupBlurClose();
   });
-  win.on('resized', () => onPopupResized());
-  // 「鼠标离开就关」的轮询放到窗口真的显示出来之后（popup:present）再开：
-  // 弹窗要等图标算好才开始显示，趁它还没露面就计时会让它刚出来就被收掉。
-  winFactory.loadPage(win, 'popup.html', {
-    kind,
-    ...(kind === 'basket' ? { id: payload.id } : { path: payload.path })
-  });
+  winFactory.loadPage(win, 'popup.html');
   return win;
 }
 
-async function toggleFolderPopup(kind, payload, anchorXInDock) {
+function toggleFolderPopup(kind, payload, anchor, dockKey = null) {
   cancelPopupBlurClose();
   const key = popupKeyFor(kind, payload);
   console.log(`[popup] toggle kind=${kind} key=${key} 现有=${popupKey} 窗口=${Boolean(popupWindow)}`);
@@ -3154,8 +2810,7 @@ async function toggleFolderPopup(kind, payload, anchorXInDock) {
     closeFolderPopup('再点一次');
     return { open: false };
   }
-  await openFolderPopup(kind, payload, anchorXInDock);
-  return { open: Boolean(popupWindow) };
+  return { open: Boolean(openFolderPopup(kind, payload, anchor, dockKey)) };
 }
 
 // ------------------------------------------------------------------ 窗口：右键菜单
@@ -3232,8 +2887,7 @@ function openMenuWindow(event, payload = {}) {
   if (!items.some((item) => !item.separator)) return Promise.resolve(null);
 
   closeMenuWindow(null);            // 连点两次右键：先收掉上一个（顺带把上一个等的人放掉）
-  // 上面这次 closeMenuWindow 会补挂一个 220ms 的「失焦就收」；菜单马上要重新打开，
-  // 那颗定时炸弹得就地拆掉——否则用户看菜单超过 220ms，弹窗就在菜单还开着的时候被收走
+  // closeMenuWindow 会恢复失焦检测。菜单马上重新打开，先取消本次检测。
   // （点「重命名」自然也就没了落点，名字又画回原名）。
   cancelPopupBlurClose();
   const owner = BrowserWindow.fromWebContents(event.sender);
@@ -3397,7 +3051,6 @@ function installTray() {
   tray.setToolTip(APP_NAME);
   const menu = Menu.buildFromTemplate([
     { label: '切换专注模式', click: () => { settings.focus_manual = !settings.focus_manual; persist(); updateFocusMode(); } },
-    { label: '一键整理桌面…', click: () => openOrganizerWindow() },
     {
       label: '新建文件夹',
       click: () => {
@@ -3524,11 +3177,10 @@ function registerIpc() {
       console.log(`[basket] 拒绝重排不属于筐「${basket.name}」的路径：${target}`);
       return popupDataFor('basket', { id: basket.id });
     }
-    return withEntryIcons(popupDataFor('basket', { id: replaceBasket(next).id }), POPUP_NAVIGATE_ICON_WAIT_MS);
+    return popupDataFor('basket', { id: replaceBasket(next).id });
   });
 
   guardHandle('basket:update', (_event, { basket }) => {
-    if (organizeBusy) throw new Error('整理或撤销期间不能修改筐');
     const current = findBasket(basket && basket.id);
     if (!current) return null;
     // items 与 dir 以主进程为准：这两个字段管着磁盘上的东西，不接受渲染层改写
@@ -3672,7 +3324,6 @@ function registerIpc() {
     ));
     const parent = oldPath ? path.dirname(String(oldPath)) : '';
     if (!inBasket && !dirWritableInPopup(parent)) return { ok: false, error: '这个文件不在筐里' };
-    if (organizeBusy) return { ok: false, error: '整理或撤销期间请稍候' };
     const clean = basketfiles.sanitizeFileName(newName);
     if (!clean) return { ok: false, error: '这个名字用不了' };
     if (!fs.existsSync(oldPath)) return { ok: false, error: '文件已经不在了' };
@@ -3972,7 +3623,7 @@ async function basketPreviewFor(basket) {
   });
 
   // 点击 Dock 快捷方式：指向文件夹的弹文件夹弹窗（再点一次收起），其余交给系统打开
-  guardHandle('dock:activate', async (_event, { path: target, itemCenterX }) => {
+  guardHandle('dock:activate', async (_event, { path: target, anchor }) => {
     closeMenuIfOpen();   // POP-1：点 Dock 不发生焦点转移，菜单收不到自己的 blur
     // 归属校验（SEC-2）：目标必须在 Dock 清单里（或对上系统项的解析名），否则不开
     if (!dockTargetAllowed(target)) {
@@ -3982,7 +3633,7 @@ async function basketPreviewFor(basket) {
     cancelPopupBlurClose();
     const dirTarget = dirTargetForShortcut(target);
     if (dirTarget) {
-      const result = await toggleFolderPopup('dir', { path: dirTarget }, itemCenterX);
+      const result = toggleFolderPopup('dir', { path: dirTarget }, anchor, 'p:' + target);
       return { opened: result.open ? 'popup' : 'none' };
     }
     if (popupWindow) closeFolderPopup('点开了别的条目');
@@ -3991,7 +3642,7 @@ async function basketPreviewFor(basket) {
   });
 
   // 点击 Dock 里的文件夹（筐）：切换对应弹窗
-  guardHandle('folder:toggle', (_event, { kind, id, path: target, itemCenterX }) => {
+  guardHandle('folder:toggle', (_event, { kind, id, path: target, anchor }) => {
     closeMenuIfOpen();   // POP-1
     if (kind !== 'basket') {
       // dir 视图的根必须有静态归属（SEC-2）：否则任意路径一起头，下面的文件就都能 open 了。
@@ -4000,9 +3651,9 @@ async function basketPreviewFor(basket) {
         console.log(`[popup] 拒绝对归属外目录弹窗：${target}`);
         return { open: false };
       }
-      return toggleFolderPopup('dir', { path: target }, itemCenterX);
+      return toggleFolderPopup('dir', { path: target }, anchor);
     }
-    return toggleFolderPopup('basket', { id }, itemCenterX);
+    return toggleFolderPopup('basket', { id }, anchor, 'basket:' + id);
   });
 
   // 右键菜单：自绘菜单窗（见 openMenuWindow）。返回被选中的 key，取消返回 null。
@@ -4014,7 +3665,7 @@ async function basketPreviewFor(basket) {
   ipcMain.handle('menu:pick', (_event, { key } = {}) => {
     const picked = key === undefined ? null : String(key);
     // 「重命名」会打开行内输入框：这一刻就把弹窗护住。等渲染层上报再护就来不及了——
-    // 菜单关掉后补挂的失焦收窗只有 220ms，IPC 往返经常比它慢（实测弹窗先收、名字白改）。
+    // 菜单关掉后会恢复失焦检测，而输入框需要等 IPC 往返。
     if (picked && MENU_EDITOR_KEYS.has(picked)) {
       popupEditorPendingUntil = Date.now() + POPUP_EDITOR_PENDING_MS;
       cancelPopupBlurClose();
@@ -4028,57 +3679,28 @@ async function basketPreviewFor(basket) {
     return true;
   });
 
-  ipcMain.handle('popup:ready', async (event) => {
+  ipcMain.handle('popup:ready', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win !== popupWindow || !popupPayload) return null;
-    popupPageReady = true;      // 页面已就绪，这个窗口之后可以复用
+    if (!win || win !== popupWindow) return null;
+    popupPageReady = true;
+    return popupPayload;
+  });
+
+  ipcMain.handle('popup:refresh', (event, revision) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win !== popupWindow || revision !== popupPayload?.presentationId) return null;
     return rebuildPopupPayload();
   });
 
-  ipcMain.handle('popup:present', async (event, revision) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    // showInactive：显示但不抢用户当前应用的焦点（Dock 本身也不抢焦点，体验一致）
-    if (win !== popupWindow || win.isDestroyed()) return false;
-    // 正在收起（closeFolderPopup 已经把内容清了）：别掐掉隐藏定时器、也别把窗口
-    // 重新露出来，让收起动画走完（POP-3）。这一条同时挡住"收起动画期间点到窗口"
-    // 把 away 轮询又挂回去、对着马上要隐藏的窗口空转的问题。
-    if (!popupKey || !popupPayload || revision !== popupRevision) return false;
-    // 关掉上一次收起留下的隐藏定时器：关闭动画 210ms 内再次打开不能被旧定时器盖掉（POP-3）
-    clearTimeout(popupHideTimer);
-    popupHideTimer = null;
-    clearPopupIdleRelease();   // 又被打开了：别让"空闲释放"把它拆掉
-    // 等页面画出第一帧再显示：不然窗口先亮起来、内容后到，磨砂模式会闪一下空白矩形
-    // （看起来就是"弹出来一顿"）。复用热窗口时早就画好了，这里不会等。
-    if (!popupPainted) {
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 150);
-        win.once('ready-to-show', () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
-    if (win.isDestroyed() || win !== popupWindow || revision !== popupRevision) return false;
-    popupPainted = true;
-    // 从"点下去"到"真的看见"花了多久——量弹窗手感的：第一次要起渲染进程，
-    // 之后复用热窗口应该只有几毫秒
-    if (popupOpenedAt) {
-      console.log(`[popup] ${popupOpenMode}：从点击到显示 ${Date.now() - popupOpenedAt}ms`);
-      popupOpenedAt = 0;
-      popupOpenMode = '';
-    }
-    if (!win.isVisible()) win.showInactive();
-    // 窗口真露面了才开"鼠标离开就关"的轮询（POP-3）：对隐藏窗口跑没有意义，白留定时器
-    if (!win.isVisible()) return false;
-    startPopupAwayWatch();
-    return true;
-  });
+  ipcMain.handle('popup:present', (event, revision) =>
+    popupPresentation.present(BrowserWindow.fromWebContents(event.sender), revision));
 
   ipcMain.handle('popup:exit-finished', (event, revision) =>
-    finishPopupClose(BrowserWindow.fromWebContents(event.sender), revision));
+    popupPresentation.finish(BrowserWindow.fromWebContents(event.sender), revision));
 
-  ipcMain.handle('popup:close', (event) => {
-    if (BrowserWindow.fromWebContents(event.sender) !== popupWindow) return false;
+  ipcMain.handle('popup:close', (event, revision) => {
+    if (!popupPayload || BrowserWindow.fromWebContents(event.sender) !== popupWindow ||
+        revision !== popupPayload.presentationId) return false;
     closeFolderPopup('页面要求');
     return true;
   });
@@ -4095,7 +3717,7 @@ async function basketPreviewFor(basket) {
     return true;
   });
 
-  // 行内改名期间把弹窗钉住：右键菜单关掉后主进程补挂的 220ms「失焦就收」、鼠标离开轮询、
+  // 行内改名期间把弹窗钉住：菜单关掉后恢复的失焦检测、鼠标离开轮询、
   // Dock 收起/热键，全都不许把输入框收掉（否则打了一半的名字被当成取消，格子画回原名）。
   // 只认当前弹窗窗口自己发的状态，别的窗口改不了这个标志。
   ipcMain.handle('popup:rename-state', (event, { active } = {}) => {
@@ -4165,10 +3787,10 @@ async function basketPreviewFor(basket) {
   });
 
   // 弹窗内导航：进入子目录 / 返回上级。窗口不动，磨砂背景也不变。
-  // 图标只等很短一下（热缓存是立刻的），剩下的由渲染层自己补——翻目录要立刻出内容。
-  ipcMain.handle('popup:navigate', async (event, { path: target }) => {
+  // 先返回文件列表，由页面按可见区域请求 Shell 图标。
+  ipcMain.handle('popup:navigate', (event, { path: target } = {}) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win !== popupWindow || !target) return null;
+    if (!win || win !== popupWindow || !popupKey || !target) return null;
     // 归属闸门（SEC-2）：只许在会话走过的地方与本就归属的目录之间上/下一格
     if (!canEnterPopupDir(target)) {
       console.log(`[popup] 拒绝对归属外目录的浏览：${target}`);
@@ -4177,22 +3799,15 @@ async function basketPreviewFor(basket) {
     const listing = filebrowse.listEntries(target);
     const entries = withFolderSkins(listing.entries || []);
     if (!listing.error) rememberPopupDir(target);   // 真走过去了才记进会话（SEC-2）
-    const result = await withEntryIcons(
-      {
-        kind: 'dir',
-        name: path.basename(target) || target,
-        path: target,
-        parent: filebrowse.parentOf(target),
-        entries,
-        error: listing.error,
-        iconSize: settings.icon_size
-      },
-      POPUP_NAVIGATE_ICON_WAIT_MS
-    );
-    // 预热挪到返回值算完之后（AN-2，warmEntryIcons 内部再 setImmediate 分拍）：
-    // 原来是同步逐个探测（.lnk 的 statSync+readFileSync）堵在 handler 首轮，拖慢这次返回
-    warmEntryIcons(entries, settings.icon_size);
-    return result;
+    return {
+      kind: 'dir',
+      name: path.basename(target) || target,
+      path: target,
+      parent: filebrowse.parentOf(target),
+      entries,
+      error: listing.error,
+      iconSize: settings.icon_size
+    };
   });
 
   // 弹窗里「新建文件夹」（4.0）：筐视图建在筐目录里，并当场登记成筐的顶层条目——
@@ -4282,22 +3897,19 @@ async function basketPreviewFor(basket) {
     return { ok: true, moved, copied, skipped, failed, target, registered: false };
   });
 
-  // 拖右下角把手改弹窗尺寸（#3）：夹到合法范围与所在屏工作区内，再 setBounds，
-  // 触发的 resized 会被防抖落盘。返回 false 表示这个窗口已经不算数了（被顶掉/销毁）。
-  ipcMain.handle('popup:resize', (event, { width, height } = {}) => {
+  ipcMain.handle('popup:resize', (event, { revision, width, height } = {}) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win !== popupWindow || !win || win.isDestroyed()) return false;
-    let w = Math.round(Number(width));
-    let h = Math.round(Number(height));
-    if (!Number.isFinite(w) || !Number.isFinite(h)) return false;
-    w = Math.max(store.POPUP_WIDTH_MIN, Math.min(store.POPUP_WIDTH_MAX, w));
-    h = Math.max(store.POPUP_HEIGHT_MIN, Math.min(store.POPUP_HEIGHT_MAX, h));
-    const area = activeDisplay().workArea;
-    w = Math.min(w, area.width - POPUP_EDGE_GAP * 2);
-    h = Math.min(h, area.height - POPUP_EDGE_GAP * 2);
-    const bounds = win.getBounds();
-    win.setBounds({ x: bounds.x, y: bounds.y, width: w, height: h });
-    return true;
+    if (!win || win !== popupWindow || win.isDestroyed() || !popupAnchor ||
+        revision !== popupPayload?.presentationId || !Number.isFinite(width) || !Number.isFinite(height)) return null;
+    const size = {
+      width: Math.max(store.POPUP_WIDTH_MIN, Math.min(store.POPUP_WIDTH_MAX, Math.round(width))),
+      height: Math.max(store.POPUP_HEIGHT_MIN, Math.min(store.POPUP_HEIGHT_MAX, Math.round(height)))
+    };
+    const { bounds, motion } = layoutFolderPopup(size, win.getBounds().x);
+    popupPresentation.position(win, bounds);
+    popupPayload = { ...popupPayload, motion };
+    persistPopupSize(bounds.width, bounds.height);
+    return motion;
   });
 
   ipcMain.handle('file:icon', (_event, { path: target, size }) => iconFor(target, size || 48));
@@ -4439,7 +4051,7 @@ async function basketPreviewFor(basket) {
   // 设置补丁的统一入口：合并 → 主题解析 → 落盘 → 按变化面同步 Dock，返回新设置。
   // settings:update 和 settings:reset 都走这一条路，行为不会分叉。
   function applySettingsPatch(rawPatch) {
-    if (organizeBusy || basketAddActive || fileMutationBusy) throw new Error('文件操作进行中，请稍候修改设置');
+    if (basketAddActive || fileMutationBusy) throw new Error('文件操作进行中，请稍候修改设置');
     const patch = sanitizeSettingsPatch(rawPatch);   // SEC-6：键白名单在合并前过滤
     const before = {
       dock_enabled: settings.dock_enabled,
@@ -4644,6 +4256,7 @@ if (!singleInstance) {
     // 拔掉外接屏而剩余内屏度量恰好没变，就什么都不会触发（这里本来就写着「显示器增减
     // 也要处理」，只是事件没挂全）。三条共用一个处理函数，免得以后再漏。
     const onDisplaysChanged = () => {
+      closeFolderPopup('显示器变化');
       applyDockGeometry();
       if (dockWindow?.__dockNativeShape) {
         setDockNativeShape(dockWindow, dockWindow.__dockNativeShape.rects, null, true);

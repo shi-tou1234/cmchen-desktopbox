@@ -24,8 +24,6 @@ const DEFAULTS = {
   low_memory: true,
   focus_manual: false,
   focus_fullscreen: true,
-  organize_rules: [],
-  organize_exclude: ['~$*', '*.tmp', '*.crdownload', '*.part'],
   music_viz: true,            // 音乐律动：屏幕底部一条随系统外放音量跳动的频谱条（QQ音乐/网易云/网页播放器都算）
   // 频谱外形/配色（设置面板里可改）：
   //   viz_style   bars=柱状（默认）／mirror=上下对称柱／wave=连贯波形
@@ -270,8 +268,6 @@ function mergedSettings(raw) {
   for (const key of ['low_memory', 'focus_manual', 'focus_fullscreen']) {
     out[key] = typeof raw[key] === 'boolean' ? raw[key] : DEFAULTS[key];
   }
-  out.organize_rules = require('./organize').normalizeRules(raw.organize_rules).map(r => ({ ...r, extensions: r.extensions.join(',') }));
-  out.organize_exclude = Array.isArray(raw.organize_exclude) ? raw.organize_exclude.filter(x => typeof x === 'string').slice(0, 100).map(x => x.trim().slice(0, 160)).filter(Boolean) : [...DEFAULTS.organize_exclude];
   out.music_viz =
     typeof raw.music_viz === 'boolean' ? raw.music_viz : DEFAULTS.music_viz;
   out.viz_style = VIZ_STYLES.includes(raw.viz_style) ? raw.viz_style : DEFAULTS.viz_style;
