@@ -27,7 +27,7 @@ assets/          图标资源：应用图标 + folders/ 下 12 张 Kimicon 文�
 | `store.js` | settings.json 读写、默认值、字段归一化 | 纯逻辑，有单测 |
 | `baskets.js` / `basketfiles.js` | 筐的数据模型 / 文件搬运管线（保护集、跨卷回退） | 纯逻辑，有单测 |
 | `folderskins.js` | 弹窗里文件夹的外观：把 12 款 Kimicon 分给各文件夹（同窗口不重款、分过的不再变） | 纯逻辑，有单测；图片在 `assets/folders/`，账本存 `settings.folder_skins` |
-| `mouseState.js` | 全局鼠标状态、Dock 在光标位置的真实 Z 序遮挡检查 | 复用同一个侦察进程，物理像素转 DIP；旧按住热键链路已移除 |
+| `mouseState.js` | 全局鼠标状态：原生助手报回来的 `held` / `overDesktop`（是否正拖着东西、是否停在桌面） | 复用同一个侦察进程，物理像素转 DIP；桌面根窗口判定在原生助手里，这里只解析协议；旧按住热键链路已移除 |
 | `zorder.js` / `windowLayer.js` | 置顶 / 桌面层摆放（SetWindowPos） | 通过一次性 PowerShell |
 | `shellIcons.js` | 快捷方式解析、图标抽取（不带小箭头） | 有缓存 |
 | `weather.js` | 天气取数（Open-Meteo）与城市解析 | 纯逻辑 + 网络 |

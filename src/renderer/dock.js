@@ -18,10 +18,10 @@ function shade(hex, amount) {
   return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
 }
 
-// 文件夹筐图标：按筐的主色画一个 Windows 风格的文件夹（筐没有磁盘路径可问系统要图标）。
-// 每个筐颜色不同，Dock 上并排摆着时一眼能分清是谁（#2）。传空就用原来的金色。
-function folderIcon(color) {
-  const base = color && /^#[0-9a-f]{6}$/i.test(color) ? color : '#e8973a';
+// 文件夹筐图标：中性灰画一个 Windows 风格的文件夹（筐没有磁盘路径可问系统要图标）。
+// 底板中性化后不再按筐主色染色——颜色只留给真实文件图标，筐靠名字和内容区分。
+function folderIcon() {
+  const base = '#9aa2ac';
   const top = shade(base, 1.18);      // 翻盖高光
   const body1 = base;                 // 正面渐变上端
   const body2 = shade(base, 0.78);    // 正面渐变下端
@@ -126,11 +126,12 @@ function makeNode(entry) {
   const img = document.createElement('img');
   img.alt = '';
   if (entry.type === 'basket' && entry.preview && entry.preview.icons && entry.preview.icons.length) {
-    // 叠放预览（1.4.0）：筐色底板上 2×2 摆前 4 个条目缩略 + 数量角标（手机文件夹那味）
+    // 小尺寸仍保留四格，避免缩略图挤成一团。
     const stack = document.createElement('div');
     stack.className = 'dock-stack';
-    stack.style.setProperty('--tint', entry.color || '#e8973a');
-    for (const url of entry.preview.icons.slice(0, 4)) {
+    stack.classList.toggle('open', openFolderKey === node.key);
+    stack.classList.toggle('dense', entry.preview.icons.length > 4);
+    for (const url of entry.preview.icons) {
       const mini = document.createElement('img');
       mini.alt = '';
       mini.draggable = false;
@@ -140,8 +141,8 @@ function makeNode(entry) {
     item.append(stack);
     node.stack = stack;
   }
-  if (entry.type === 'basket' && !node.stack) {
-    img.src = folderIcon(entry.color);
+  if (entry.type === 'basket') {
+    if (!node.stack) img.src = folderIcon();
   } else if (entry.type === 'weather') {
     img.src = weatherIcons.tile();   // 先摆兜底图，免得这一格空一下
     // 天气：优先用 Windows 天气应用的真图标（问 shell 要 AppsFolder 解析名），
@@ -378,20 +379,17 @@ function shortcutIndexOf(entry) {
 // 直接 getBoundingClientRect 量到的是被抬过的矩形——拿它当 FLIP 基线，新节点会从错误的
 // 放大位滑回来、肉眼可见抖一下。所以量之前临时清掉 inline transform、量完立刻恢复：
 // 整段同步执行，两次绘制之间浏览器没有机会重排上屏，不会闪。
-function layoutRect(el) {
+function layoutRect(el, target = el) {
   const saved = el.style.transform;
   el.style.transform = '';
-  const rect = el.getBoundingClientRect();
+  const rect = target.getBoundingClientRect();
   el.style.transform = saved;
   return rect;
 }
 
 function folderAnchor(node) {
-  const original = node.el.style.transform;
-  node.el.style.transform = '';
-  const rect = (node.stack || node.img).getBoundingClientRect();
-  node.el.style.transform = original;
-  return { centerX: rect.left + rect.width / 2, top: rect.top };
+  const rect = layoutRect(node.el, node.stack || node.img);
+  return { centerX: rect.left + rect.width / 2, top: rect.top, height: rect.height, columns: node.stack?.classList.contains('dense') ? 3 : 2 };
 }
 
 function toggleBasketFromDock(node) {
@@ -410,6 +408,7 @@ function playDockHop(node) {
 
 api.onDockFolderActive((key) => {
   openFolderKey = key;
+  for (const node of nodes) node.stack?.classList.toggle('open', node.key === key);
   ensureTick();
 });
 
@@ -444,45 +443,11 @@ function removeLeavingGhost(ghost) {
 
 function render() {
   document.documentElement.style.setProperty('--icon', iconSize + 'px');
-  // 空 Dock：一条都没有时显示一行拖拽提示（#4）。
-  // 条目不是"啪"一下全灭：先把现有条目克隆成离场幽灵播缩小淡出（与下面认领分支同一套做法），
-  // 幽灵挂在 document.body 上，随后清空 dockEl 不影响它。
-  if (!entries.length) {
-    for (const node of nodes) {
-      const ghost = node.el.cloneNode(true);
-      ghost.classList.add('leaving');
-      ghost.classList.remove('dragging');
-      // 清掉动画帧留下的内联 transform/opacity，否则它们会盖住 .leaving 的缩小淡出
-      ghost.style.transform = '';
-      ghost.style.opacity = '';
-      const rect = layoutRect(node.el);   // 量本征位置（元素还挂在 DOM 上，清空前先量）
-      ghost.style.left = rect.left + 'px';
-      ghost.style.top = rect.top + 'px';
-      ghost.style.width = rect.width + 'px';
-      ghost.style.height = rect.height + 'px';
-      document.body.append(ghost);
-      if (motionOff()) {
-        ghost.remove();
-        continue;
-      }
-      requestAnimationFrame(() => ghost.classList.add('gone'));
-      setTimeout(() => removeLeavingGhost(ghost), 260);
-    }
-    dockEl.innerHTML = '';
-    nodes = [];
-    const hint = document.createElement('div');
-    hint.className = 'dock-empty';
-    hint.textContent = '把文件或快捷方式拖到这里';
-    dockEl.append(hint);
-    reportDockShape();
-    return;
-  }
-
   // 重画前先记住旧图标的位置和身份，好让这次重画有"来龙去脉"：
   // 新来的淡入放大、走掉的缩小淡出、留下的按位移滑过去（拖拽排序也吃这套）
   const before = new Map();
   for (const node of nodes) {
-    before.set(node.key, { el: node.el, rect: layoutRect(node.el) });
+    before.set(node.key, { el: node.el, rect: layoutRect(node.el), hopAt: node.hopAt });
   }
 
   dockEl.innerHTML = '';
@@ -492,6 +457,13 @@ function render() {
     dockEl.append(node.el);
     return node;
   });
+  if (!nodes.length) {
+    const hint = document.createElement('div');
+    hint.className = 'dock-empty';
+    hint.textContent = '把文件或快捷方式拖到这里';
+    dockEl.append(hint);
+    reportDockShape();
+  }
   measureNodes();
 
   nodes.forEach((node, index) => {
@@ -499,6 +471,7 @@ function render() {
     if (old) {
       before.delete(node.key);
       if (motionOff()) return;   // 减弱动画：直接落位，不播 FLIP 滑动
+      node.hopAt = old.hopAt;   // 固定、改名等刷新与点击重叠时，沿用同一次弹跳
       const rect = node.el.getBoundingClientRect();
       node.dx = old.rect.left - rect.left;
       node.dy = old.rect.top - rect.top;
@@ -544,15 +517,14 @@ function measureNodes() {
 }
 
 async function refresh() {
-  const state = await api.getState();
+  const [state, data, weather] = await Promise.all([api.getState(), api.getDockItems(), api.getWeather().catch(() => null)]);
   applyRuntimeFlags(state);
   iconSize = state.settings.dock_icon_size || 48;
   // 悬停放大程度由设置决定（百分比 → 比例）
   const magnify = Number(state.settings.dock_magnify);
   boostScale = Math.max(0, (Number.isFinite(magnify) ? magnify : 50) / 100);
-  const data = await api.getDockItems();
   // 天气快照要在建节点之前拿到：天气条目那行气温是画的时候就写上的
-  weatherState = await api.getWeather().catch(() => null);
+  weatherState = weather;
   entries = [
     // 顺序：系统虚拟项（此电脑/回收站/天气）→ 筐 → 快捷方式
     ...(data.specials || []).map((item) => ({
@@ -798,7 +770,7 @@ function tick() {
     node.dy = Math.abs(node.dy) < 0.4 ? 0 : node.dy * slideK;
 
     const resting =
-      !node.influence && !node.press && !hop && !node.enter && !node.dx && !node.dy;
+      !node.influence && !node.press && !node.hopAt && !node.enter && !node.dx && !node.dy;
     if (resting) {
       node.el.style.transform = '';
       node.el.style.opacity = '';

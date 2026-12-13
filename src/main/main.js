@@ -168,13 +168,15 @@ const CACHE_MAX = 1024;
 
 // 往缓存里写一条（超出上限就丢弃插入序最老的那条）
 function cacheSet(map, key, value) {
+  const size = v => typeof v === 'string' ? v.length * 2 : 128;
+  if (!map.size) map.bytes = 0;
+  if (map.has(key)) map.bytes -= size(map.get(key));
   map.set(key, value);
+  map.bytes += size(value);
   const limit = settings?.low_memory ? 128 : CACHE_MAX;
-  let bytes = 0;
-  for (const v of map.values()) bytes += typeof v === 'string' ? v.length * 2 : 128;
-  while (map.size > limit || bytes > 8 * 1024 * 1024) {
+  while (map.size > limit || map.bytes > 8 * 1024 * 1024) {
     const oldest = map.keys().next().value;
-    const v = map.get(oldest); bytes -= typeof v === 'string' ? v.length * 2 : 128;
+    map.bytes -= size(map.get(oldest));
     map.delete(oldest);
   }
 }
@@ -349,7 +351,10 @@ function findBasket(id) {
 }
 
 function replaceBasket(basket) {
-  basket = { ...basket, pinned: (basket.pinned || []).filter(p => (basket.items || []).some(item => basketfiles.samePath(item, p))) };
+  if (basket.pinned?.length) {
+    const owned = new Set((basket.items || []).map(basketfiles.keyOf));
+    basket = { ...basket, pinned: basket.pinned.filter(p => owned.has(basketfiles.keyOf(p))) };
+  }
   basketScanCache.delete(basket.id);
   settings.baskets = settings.baskets.map((item) => (item.id === basket.id ? basket : item));
   persist();
@@ -590,79 +595,46 @@ async function migrateBasketFiles() {
   return { moved, copied, failed };
 }
 
-// 筐视图的扫描缓存（PE-1）：弹窗每 2 秒轮询 basket:get，每次对每个条目做
-// existsSync/statSync 太贵。筐目录自身的 mtime 就是"里面增删过没有"的凭证：
-// 没变、清单也没变 → 直接复用上次的逐条结果；变了才重扫（清残影的语义不变，
-// 依旧在全量扫描那一次里 replaceBasket→persist）。筐目录不可用时不走缓存（老路径）。
-// 注意：登记在筐目录**之外**的老条目被外部删除不会改目录 mtime，会晚一拍才变灰，
-// 点「清理失效项」（basket:prune，仍逐条 existsSync）会立刻纠正。
-const basketScanCache = new Map();   // basketId -> { stamp, keys, entries }
+// 同一目录的时间戳和原始清单都匹配时复用扫描。保留清单副本，避免原地修改误命中。
+const basketScanCache = new Map();
 
-function sameItemList(items, cachedKeys) {
-  const list = items || [];
-  if (list.length !== cachedKeys.length) return false;
-  for (let i = 0; i < list.length; i += 1) {
-    if (basketfiles.keyOf(list[i]) !== cachedKeys[i]) return false;
-  }
-  return true;
-}
-
-// 把一个筐转成渲染层直接可用的视图：带上每个条目是否存在、是不是目录
 function basketView(basket) {
-  if (basket?.id) basket = findBasket(basket.id); // await 过的旧对象不能把撤销前清单写回来
+  if (basket?.id) basket = findBasket(basket.id);
   if (!basket) return null;
-  let dirReady = false;
-  if (basket.dir) { try { fs.readdirSync(basket.dir); dirReady = true; } catch (_) {} }
-  // 目录 mtime：一次 stat 代替逐条 existsSync（PE-1）。读不到就当不可缓存。
-  let stamp = '';
-  if (dirReady) {
-    try {
-      stamp = String(fs.statSync(basket.dir).mtimeMs);
-    } catch (_) {
-      stamp = '';
-    }
-  }
+  const { dir, items = [] } = basket;
+  let stamp;
+  try {
+    if (dir) stamp = fs.statSync(dir).mtimeMs;
+  } catch (_) { /* 离线目录不复用、不清理 */ }
   const cached = basketScanCache.get(basket.id);
-  if (
-    stamp &&
-    cached &&
-    cached.stamp === stamp &&
-    sameItemList(basket.items, cached.keys)
-  ) {
+  if (stamp != null && cached?.stamp === stamp && cached.dir === dir &&
+      items.length === cached.items.length && items.every((item, i) => item === cached.items[i])) {
     return { ...basket, entries: cached.entries };
   }
 
-  // 文件管理器里删掉的条目：清单里直接消失（不留灰色残影）。只在筐目录本身 accessible 时才清：
-  // 盘不在/目录被占用时整筐都不能动，免得一次误判把清单清光。清掉的只是登记，磁盘本来就没这个文件了。
-  if (dirReady) {
-    const { items, removed } = basketModel.dropMissing(basket.items, item => {
-      try { fs.statSync(item); return true; } catch (error) { return !['ENOENT', 'ENOTDIR'].includes(error.code); }
-    });
-    if (removed.length) {
-      basket = replaceBasket(basketModel.updateItems(basket, items));
-      console.log(`[basket] 「${basket.name}」清掉 ${removed.length} 条已不存在的登记`);
-    }
+  // 目录可列举且条目明确不存在时才清登记。权限错误只标灰。
+  let readable = false;
+  if (dir) {
+    try { fs.readdirSync(dir); readable = true; } catch (_) {}
   }
-  const entries = (basket.items || []).map((item) => {
-    let exists = false;
-    let isDir = false;
+  const entries = [];
+  for (const item of items) {
+    let stat;
     try {
-      const stat = fs.statSync(item);
-      exists = true;
-      isDir = stat.isDirectory();
-    } catch (_) {
-      exists = false;
+      stat = fs.statSync(item);
+    } catch (error) {
+      if (readable && ['ENOENT', 'ENOTDIR'].includes(error.code)) continue;
     }
-    return { path: item, name: path.basename(item) || item, exists, isDir };
-  });
-  if (stamp) {
-    basketScanCache.set(basket.id, {
-      stamp,
-      keys: (basket.items || []).map((item) => basketfiles.keyOf(item)),
-      entries
-    });
+    entries.push({ path: item, name: path.basename(item) || item, exists: !!stat, isDir: stat?.isDirectory() ?? false });
+  }
+  if (entries.length !== items.length) {
+    basket = replaceBasket(basketModel.updateItems(basket, entries.map(entry => entry.path)));
+    console.log(`[basket] 「${basket.name}」清掉 ${items.length - entries.length} 条已不存在的登记`);
+  }
+  if (readable && stamp != null) {
+    basketScanCache.set(basket.id, { stamp, dir, items: [...(basket.items || [])], entries });
   } else {
-    basketScanCache.delete(basket.id);   // 目录不可用：不留会误导下次的旧缓存
+    basketScanCache.delete(basket.id);
   }
   return { ...basket, entries };
 }
@@ -2143,41 +2115,25 @@ function addDockPaths(paths, from = '?') {
   return items;
 }
 
-// 预取 Dock 里靠 shell 解析的图标（快捷方式与系统虚拟项）。从这里一次性发起，
-// 避免渲染层逐条请求把同一批拆成好几个 PowerShell 进程——每次都重付一遍编译开销。
-// 已有缓存时整批直接命中，等于空操作。
-function prewarmDockIcons() {
-  const jobs = [];
-  for (const item of settings.dock_items) {
-    if (String(item).toLowerCase().endsWith('.lnk')) {
-      jobs.push(shellIcons.iconDataUrl(item, 96));
-    }
-  }
-  for (const id of settings.dock_specials) {
-    const special = specials.findSpecial(id);
-    if (special) jobs.push(shellIcons.parsingNameIconDataUrl(special.parsingName, 96));
-  }
-  if (jobs.length) Promise.all(jobs).catch(() => {});
+// 只有 .lnk 会由 iconFor 送入 Shell。按相同分辨率预热，其他文件走 Electron。
+function prewarmLinks(items) {
+  const links = new Set(items.filter(item => /\.lnk$/i.test(item)));
+  return Array.from(links, item => shellIcons.iconDataUrl(item, shellIcons.ICON_PX));
 }
 
-// 预热所有筐里条目的图标：这样第一次打开某个筐的弹窗时图标已经在缓存里，
-// 窗口一出来就是齐的（不然图标会在展开动画播到一半时才开始解码，看着一顿一顿）。
-// 与 Dock 那批一样一次性批量发起，命中缓存时等于空操作。
-function prewarmBasketIcons() {
-  if (settings.low_memory) return;
-  // 与渲染层的请求分辨率对齐（96）：键不一致的话预热等于白热，弹窗首帧还得现抽
-  const size = 96;
-  const jobs = [];
-  const seen = new Set();
-  for (const basket of settings.baskets) {
-    for (const item of basket.items || []) {
-      const key = `${size}:${store.pathKey(item)}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      jobs.push(shellIcons.iconDataUrl(item, size));
-    }
+function prewarmDockIcons() {
+  const jobs = prewarmLinks(settings.dock_items);
+  for (const id of settings.dock_specials) {
+    const special = specials.findSpecial(id);
+    if (special?.parsingName) jobs.push(shellIcons.parsingNameIconDataUrl(special.parsingName, 96));
   }
-  if (jobs.length) Promise.all(jobs).catch(() => {});
+  void Promise.allSettled(jobs);
+}
+
+function prewarmBasketIcons() {
+  if (!settings.low_memory) {
+    void Promise.allSettled(prewarmLinks(settings.baskets.flatMap(basket => basket.items || [])));
+  }
 }
 
 function syncDock() {
@@ -2375,7 +2331,8 @@ function withFolderSkins(entries) {
 }
 
 function pinnedEntries(basket, entries) {
-  const pinned = new Set((basket?.pinned || []).map(basketfiles.keyOf));
+  if (!basket?.pinned?.length) return entries.map(entry => ({ ...entry, pinned: false }));
+  const pinned = new Set(basket.pinned.map(basketfiles.keyOf));
   return entries.map(entry => ({ ...entry, pinned: pinned.has(basketfiles.keyOf(entry.path)) }))
     .sort((a, b) => Number(b.pinned) - Number(a.pinned));
 }
@@ -2411,7 +2368,7 @@ function popupDataFor(kind, payload = {}) {
 function rebuildPopupPayload() {
   if (!popupSource || !popupPayload) return popupPayload;
   const fresh = popupDataFor(popupSource.kind, popupSource.payload);
-  if (fresh) popupPayload = { ...popupPayload, ...fresh };
+  if (fresh) popupPayload = { ...popupPayload, ...fresh, previewIcons: null };
   return popupPayload;
 }
 
@@ -2746,6 +2703,7 @@ function openFolderPopup(kind, payload, anchor, dockKey) {
   resetPopupBrowseSession(kind === 'dir' ? payload.path : '');
   popupPayload = {
     ...data,
+    previewIcons: data.entries.slice(0, motion.columns ** 2).map(entry => iconCache.get(`96:${store.pathKey(entry.path)}`)),
     presentationId: popupPresentation.begin(t0),
     sourceKey: popupKey,
     motion,
@@ -3389,7 +3347,7 @@ function registerIpc() {
   guardHandle('basket:delete', (_event, { basketId }) => {
     const basket = findBasket(basketId);
     if (popupWindow && popupKey === `basket:${basketId}`) closeFolderPopup('筐被删');
-    basketPreviewCache.delete(basketId);
+
     basketScanCache.delete(basketId);   // 筐没了，视图缓存跟着走（PE-1：别留无主条目）
     settings.baskets = basketModel.dropBasket(settings.baskets, basketId);
     persist();
@@ -3401,29 +3359,13 @@ function registerIpc() {
 
   // Dock 条目 = 系统虚拟项（此电脑/回收站/天气）＋筐（文件夹，点击弹文件夹弹窗）＋快捷方式；
   // 隐藏的筐不上 Dock。快捷方式的名字在这里就定好（别名优先），渲染层只管画
-// 筐的叠放预览（1.4.0）：前 4 个条目的图标 + 总数。按「筐内容签名」缓存——
-// 图标抽取走的是 PowerShell 管线，没缓存的话每次 Dock 刷新都要白抽一轮。
-const basketPreviewCache = new Map();   // id -> { key, payload }
-
-async function basketPreviewFor(basket) {
-  const view = basketView(basket);
-  const entries = view.entries || [];
-  const key = entries.map((entry) => entry.path).join('|');
-  const cached = basketPreviewCache.get(basket.id);
-  if (cached && cached.key === key && Date.now() - cached.at < 30000) return cached.payload;
-  const icons = [];
-  for (const entry of entries.slice(0, 4)) {
-    try {
-      const url = await shellIcons.iconDataUrl(entry.path, 48);
-      if (url) icons.push(url);
-    } catch (_) {
-      /* 单个图标失败不拖垮整块预览 */
-    }
+  // 与弹窗共用固定排序和图标缓存。并发提交缩略图，让 Shell 合并为一批。
+  async function basketPreviewFor(basket) {
+    const { entries } = basketView(basket);
+    const first = (basket.pinned?.length ? pinnedEntries(basket, entries) : entries).slice(0, settings.dock_icon_size >= 48 ? 9 : 4);
+    const urls = await Promise.all(first.map(entry => iconFor(entry.path, 96).catch(() => '')));
+    return { count: entries.length, icons: urls.filter(Boolean) };
   }
-  const payload = { count: entries.length, icons };
-  basketPreviewCache.set(basket.id, { key, payload, at: Date.now() });
-  return payload;
-}
 
   ipcMain.on('dock:shape', (event, rects) => {
     const win = dockWindow;
@@ -3458,17 +3400,11 @@ async function basketPreviewFor(basket) {
   });
 
   ipcMain.handle('dock:get', async () => {
-    const baskets = [];
-    for (const basket of settings.baskets.filter((item) => item.visible !== false)) {
-      baskets.push({
-        id: basket.id,
-        name: basket.name,
-        color: basket.color,
-        // 叠放预览（1.4.0）：筐色底板上 2×2 摆前 4 个条目的图标 + 数量角标；
-        // 图标走既有抽取管线（命中缓存就是零成本），按筐内容签名缓存
-        preview: await basketPreviewFor(basket)
-      });
-    }
+    const visible = settings.baskets.filter(item => item.visible !== false);
+    const baskets = await Promise.all(visible.map(async basket => ({
+      id: basket.id, name: basket.name, color: basket.color,
+      preview: await basketPreviewFor(basket)
+    })));
     return {
       specials: settings.dock_specials
         .filter((id) => process.platform === 'win32' || id === 'weather')   // 开始菜单等是 Windows 概念

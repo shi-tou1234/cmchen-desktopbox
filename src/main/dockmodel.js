@@ -221,9 +221,16 @@ function folderPopupLayout(area, dock, rowTop, anchor, size, edge = 8, left) {
   const height = Math.min(size.height, bottom - top);
   const x = bounded(Math.round(left ?? iconX - width / 2), area.x + edge, area.x + area.width - edge - width);
   const anchorX = bounded(iconX - x, 0, width);
+  // 飞行起点（弹窗窗口坐标）：Dock 筐图标中心在弹窗底边之下多深，给开场飞行当源头。
+  // anchor.height 是图标在 Dock 窗口里的实际高度（folderAnchor 测的 stack 高度）；
+  // 缺失时回落默认图标高 48。没从 Dock 打开时取窗口下沿之外 24px。
+  const iconH = Number.isFinite(anchor?.height) && anchor.height > 0 ? anchor.height : 48;
+  const sourceY = fromDock
+    ? Math.round(iconY + iconH / 2 - (bottom - height))
+    : height + 24;
   return {
     bounds: { x, y: bottom - height, width, height },
-    motion: { anchorX, attached: Boolean(fromDock) }
+    motion: { anchorX, attached: Boolean(fromDock), sourceY, columns: anchor?.columns === 3 ? 3 : 2 }
   };
 }
 

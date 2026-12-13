@@ -5,15 +5,26 @@ const el = (id) => document.getElementById(id);
 const frame = document.querySelector('.popup-frame');
 const popupMotion = createPopupMotion(frame, document.body);
 
+// 头部按钮用线条 SVG（与样稿一致），不用系统 glyph 字形——「⌂↑＋✕」在各字体里粗细对不齐
+for (const [id, path] of Object.entries({
+  btnFind: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+  btnReset: '<path d="M19 12H5m6-6-6 6 6 6"/>',
+  btnLayout: '<path d="M4 6h16M4 12h16M4 18h16"/><path stroke-width="4" d="M9 6h.1M15 12h.1M9 18h.1"/>',
+  btnUp: '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>',
+  btnAdd: '<path d="M12 5v14"/><path d="M5 12h14"/>',
+  btnClose: '<path d="m6 6 12 12"/><path d="M18 6 6 18"/>'
+})) {
+  el(id).innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+}
+
+el('btnFind').append(Object.assign(document.createElement('span'), { textContent: '搜索' }));
+
 let view = null;       // 当前视图：{ kind, name, path?, parent?, basketId?, view?, entries, error }
 let homeView = null;   // 初始视图（从筐导航出去后能回来）
-let iconSize = 48;
 // 图标请求 96px 源：150% 缩放下 48px 源是糊的（与 Dock 的预热/缓存键统一）
 const ICON_REQUEST_PX = 96;
-let canLoadIcons = false;
 // 仅为可视区域附近的条目取系统图标，长文件夹不同时发起几百次 Shell 请求。
 const iconObserver = new IntersectionObserver(records => {
-  if (!canLoadIcons) return;
   for (const record of records) {
     if (!record.isIntersecting) continue;
     iconObserver.unobserve(record.target);
@@ -32,8 +43,9 @@ let sourceKey = null;
 let closeStamp = 0;        // 区分本次开合与之前尚未完成的动画回调
 let closingMotion = null;
 
+let matches = null;
 function currentEntries() {
-  return (view && view.entries) || [];
+  return matches ?? view?.entries ?? [];
 }
 
 function applySelection() {
@@ -53,7 +65,10 @@ function applyRoving() {
     return;
   }
   if (focusIndex < 0 || focusIndex >= cells.length) focusIndex = 0;
-  for (let i = 0; i < cells.length; i += 1) cells[i].tabIndex = i === focusIndex ? 0 : -1;
+  const old = el('grid').querySelector('.cell[tabindex="0"]');
+  if (old === cells[focusIndex]) return;
+  if (old) old.tabIndex = -1;
+  cells[focusIndex].tabIndex = 0;
 }
 
 function selectSingle(entry, index) {
@@ -102,6 +117,171 @@ function columnCount() {
   return n;
 }
 
+// 扇形第一项靠近 Dock，向上滚动可浏览全部内容。只更新可见弧段。
+const stack = el('grid');
+const query = el('query');
+const layouts = { auto: '自动布局', grid: '四列网格', list: '文件列表', fan: '扇形堆栈' };
+let layout = 'auto';
+let fan = false;
+let searching = false;
+let beforeSearch = 0;
+let searchCells;
+let step = 50;
+let rows = 1;
+
+function arrangeArc() {
+  if (!fan || !stack.childElementCount) return;
+  const offset = Math.max(0, -stack.scrollTop);
+  const total = currentEntries().length;
+  if (total > rows) {
+    const first = Math.max(0, Math.min(total - rows, Math.round(offset / step)));
+    const label = `${first + 1}–${first + rows} / ${total}`;
+    if (el('count').textContent !== label) el('count').textContent = label;
+  }
+  const sign = stack.classList.contains('labels-right') ? -1 : 1;
+  const start = Math.max(0, Math.floor(offset / step) - 1);
+  const cells = reorderDrag?.placeholder ? stack.querySelectorAll(':scope > :not(.dragging-source)') : stack.children;
+  const end = Math.min(cells.length, Math.ceil((offset + stack.clientHeight) / step) + 1);
+  // 接近屏幕边缘时缩小侧向偏移，避免图标越出窗口。
+  const width = Math.min(82, stack.clientWidth * .21);
+  for (let i = start; i < end; i++) {
+    const cell = cells[i];
+    const rise = Math.max(0, (i + .5) * step - offset);
+    const turn = Math.min(1, rise / 390);
+    cell.style.setProperty('--lean', sign * width * turn * turn + 'px');
+    cell.style.setProperty('--tilt', sign * turn * 7 + 'deg');
+  }
+}
+
+// 自动模式仅在一屏能放下时展开扇形。较大的文件筐按整行分配空间。
+function layoutStack() {
+  if (!view) return;
+  const total = currentEntries().length;
+  const size = homeView?.iconSize || 48;
+  const icon = Math.min(52, Math.max(28, size * .8));
+  const head = el('btnLayout').closest('header');
+  const room = Math.max(60, innerHeight - head.offsetHeight - 32);
+  rows = Math.max(1, Math.floor(room / (icon + 9)));
+  fan = !searching && (layout === 'fan' || (layout === 'auto' && total > 0 && total <= Math.min(6, rows)));
+  const list = searching || layout === 'list';
+  document.body.classList.toggle('fan', fan);
+  document.body.classList.toggle('list', list);
+  el('btnLayout').title = '切换布局 · ' + layouts[layout];
+  el('btnLayout').setAttribute('aria-label', el('btnLayout').title);
+  el('count').textContent = total ? total + ' 项' : '';
+  el('count').style.minWidth = '';
+  el('count').title = fan && total > rows ? '向上滚动查看更多' : '文件数量';
+  el('results').textContent = total + ' / ' + (view.entries?.length || 0);
+  if (!fan) {
+    const cols = list ? 1 : layout === 'grid' ? 4 :
+      Math.max(4, Math.floor((innerWidth - 26) / Math.max(68, size + 20)));
+    const full = Math.max(1, Math.ceil(total / cols));
+    const fit = Math.max(1, Math.floor(room / (Math.min(size, room < 144 ? 32 : 42) + 30)));
+    const row = list ? 44 : Math.min(size + 36, Math.floor(room / Math.min(fit, full)));
+    stack.classList.toggle('overflowing', !list && full > fit);
+    stack.style.setProperty('--page-height', fit * row + 'px');
+    stack.style.setProperty('--cols', cols);
+    stack.style.setProperty('--row-height', row + 'px');
+    stack.style.setProperty('--tile-icon', (list ? 30 : Math.min(size, row - 30)) + 'px');
+    return;
+  }
+  const anchor = parseFloat(frame.style.getPropertyValue('--origin-x')) || innerWidth / 2;
+  const right = anchor < innerWidth / 2 - 8;
+  stack.classList.toggle('labels-right', right);
+  if (total > rows) el('count').style.minWidth = (String(total).length * 3 + 3) + 'ch';
+  step = Math.min(Math.floor(room / rows), Math.round(icon + 17));
+  const stem = right ? Math.max(innerWidth * .35, anchor) : Math.min(innerWidth * .65, anchor);
+  stack.style.setProperty('--stem', stem + 'px');
+  stack.style.setProperty('--fan-icon', icon + 'px');
+  stack.style.setProperty('--step', step + 'px');
+  stack.style.setProperty('--stack-height', rows * step + 'px');
+  arrangeArc();
+}
+
+stack.addEventListener('scroll', arrangeArc);
+stack.addEventListener('wheel', () => {
+  if (!closingMotion && document.body.classList.contains('popup-moving')) popupMotion.cancel();
+}, { passive: true });
+window.addEventListener('resize', layoutStack);
+function chooseLayout(mode) {
+  popupMotion.cancel();
+  layout = mode;
+  localStorage.setItem('basket-layout:' + sourceKey, mode);
+  stack.scrollTop = 0;
+  layoutStack();
+  if (focusIndex > 0) stack.children[focusIndex]?.scrollIntoView({ block: 'nearest' });
+}
+
+el('btnLayout').addEventListener('click', async event => {
+  if (closingMotion || reorderDrag) return;
+  const stamp = closeStamp;
+  const options = Object.entries(layouts).map(([key, name]) => ({
+    key, label: (layout === key ? '✓  ' : '　 ') + name
+  }));
+  const mode = await window.showContextMenu(options, anchorOf(event.currentTarget));
+  if (!Object.hasOwn(layouts, mode) || stamp !== closeStamp || closingMotion) return;
+  chooseLayout(mode);
+  await keepPopupOpen();
+});
+
+function setSearch(active) {
+  searching = active;
+  document.body.classList.toggle('searching', active);
+  query.value = '';
+  matches = null;
+  searchCells = active ? Array.from(stack.children) : null;
+}
+
+function toggleSearch(active) {
+  if (!view || closingMotion || reorderDrag || stack.querySelector('.rename-editor')) return;
+  if (active !== searching) {
+    popupMotion.cancel();
+    if (active) beforeSearch = stack.scrollTop;
+    if (!active && matches) {
+      query.value = '';
+      filterEntries();
+    }
+    setSearch(active);
+    layoutStack();
+    stack.scrollTop = active ? 0 : beforeSearch;
+  }
+  if (active) {
+    query.focus();
+    query.select();
+  } else el('btnFind').focus({ preventScroll: true });
+}
+
+el('btnFind').addEventListener('click', () => toggleSearch(true));
+el('btnReset').addEventListener('click', () => toggleSearch(false));
+query.addEventListener('input', () => {
+  if (!searching || closingMotion) return;
+  filterEntries();
+});
+
+// 输入只重排已有节点。保留已经取回的图标和原清单顺序，选择操作只作用于匹配项。
+function filterEntries() {
+  const terms = query.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  selection.clear();
+  anchorIndex = focusIndex = -1;
+  const oldFocus = stack.querySelector('[tabindex="0"]');
+  if (oldFocus) oldFocus.tabIndex = -1;
+  matches = terms.length ? [] : null;
+  const visible = document.createDocumentFragment();
+  view.entries?.forEach((entry, index) => {
+    if (matches) {
+      const name = entry.name.toLowerCase();
+      if (!terms.every(term => name.includes(term))) return;
+      matches.push(entry);
+    }
+    const cell = searchCells[index];
+    cell.dataset.index = matches ? matches.length - 1 : index;
+    visible.append(cell);
+  });
+  stack.replaceChildren(visible);
+  stack.scrollTop = 0;
+  updateContents();
+}
+
 function isDirEntry(entry) {
   return Boolean(entry && entry.isDir);
 }
@@ -122,8 +302,7 @@ const FALLBACK_ICON = (() => {
 })();
 
 // 文件夹外观（Kimicon 图标包，12 张插画 = 6 造型 × 2 版本，见 src/main/folderskins.js）：
-// 主进程按目录分好一款并记进配置，这里只把 id 拼成图片路径。插画本身就是一个文件夹，
-// 所以它不坐彩色釉面底板（那种底是给文件图标垫色的），直接铺在格子上。
+// 主进程按目录分好一款并记进配置，这里只把 id 拼成图片路径。
 const FOLDER_SKIN_DIR = '../../assets/folders/';
 
 function folderSkinUrl(id) {
@@ -136,43 +315,6 @@ function skinOf(entry) {
 }
 
 // ---------------------------------------------------------------- 渲染
-
-// 釉面底板的色相（宝石玻璃设计）：按扩展名给一类颜色（文档蓝、表格绿、图片粉…），
-// 认不出的按路径散列到整个色环——同一个文件永远同一种颜色
-const EXT_HUE = {
-  doc: 216, docx: 216, rtf: 216, txt: 212, md: 212, log: 212,
-  xls: 152, xlsx: 152, csv: 152,
-  ppt: 14, pptx: 14, pdf: 6,
-  png: 326, jpg: 326, jpeg: 326, gif: 326, bmp: 326, webp: 326, svg: 326, ico: 326, psd: 326,
-  mp3: 38, wav: 38, flac: 38, m4a: 38, ape: 38,
-  mp4: 288, mkv: 288, avi: 288, mov: 288, wmv: 288,
-  zip: 268, rar: 268, '7z': 268, tar: 268, gz: 268,
-  exe: 248, msi: 248, bat: 248, cmd: 248, apkg: 248,
-  iso: 200, torrent: 200
-};
-const FOLDER_HUE = 188;   // 文件夹：青绿
-const APP_HUE = 248;      // 程序/认不出的快捷方式：蓝紫
-
-function hashHue(text) {
-  let h = 5381;
-  for (let i = 0; i < text.length; i += 1) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
-  return h % 360;
-}
-
-function hueFor(entry) {
-  if (entry.isDir) return FOLDER_HUE;
-  const lower = entry.name.toLowerCase();
-  const m = lower.match(/\.([a-z0-9]+)$/);
-  const ext = m ? m[1] : '';
-  if (ext === 'lnk' || ext === 'url') {
-    // 快捷方式看真身：桌面语义里「xxx.lnk」展示时本来就不带后缀
-    const base = lower.replace(/\.(lnk|url)$/, '').match(/\.([a-z0-9]+)$/);
-    if (base && base[1] in EXT_HUE) return EXT_HUE[base[1]];
-    return APP_HUE;
-  }
-  if (ext && ext in EXT_HUE) return EXT_HUE[ext];
-  return hashHue(entry.path || entry.name);
-}
 
 function makeCell(entry, index) {
   const cell = document.createElement('div');
@@ -190,35 +332,46 @@ function makeCell(entry, index) {
     // 文件夹：直接画图标包里的那款（不用再问 shell 要系统图标，也不用异步补取）
     img.src = skinUrl;
   } else {
-    img.src = FALLBACK_ICON;
+    img.src = view.previewIcons?.[index] || FALLBACK_ICON;
     // 异步补取：拖入文件的那一拍抽取可能临时失败（主进程已改成失败不缓存），
     // 这里失败/为空就隔 2.5 秒再试，最多两轮，图标总会跟上来
     const fillIcon = (attempt) => {
-      if (!canLoadIcons || !cell.isConnected) return;
+      if (!cell.isConnected && !searching) return;
       api
         .getIcon(entry.path, ICON_REQUEST_PX)
         .then((dataUrl) => {
-          if (!canLoadIcons || !cell.isConnected) return;
-          if (dataUrl) img.src = dataUrl;
+          if (!cell.isConnected && !searching) return;
+          if (dataUrl) {
+            img.src = dataUrl;
+            if (img.flight) img.flight.src = dataUrl;
+          }
           else if (attempt < 2) setTimeout(() => fillIcon(attempt + 1), 2500);
         })
         .catch(() => {});
     };
-    cell.__loadIcon = fillIcon;
-    if (canLoadIcons) iconObserver.observe(cell);
+    if (!view.previewIcons?.[index]) {
+      cell.__loadIcon = fillIcon;
+      iconObserver.observe(cell);
+    }
   }
 
-  // 图标坐在釉面底板上（宝石玻璃设计）：底板颜色跟文件类型走；
-  // 文件夹用图标包时底板只占位、不画底色（见 .plate.plain）
   const plate = document.createElement('div');
-  plate.className = 'plate' + (skinUrl ? ' plain' : '');
-  plate.style.setProperty('--h', String(hueFor(entry)));
+  plate.className = 'plate';
   plate.append(img);
 
   const name = document.createElement('div');
   name.className = 'name';
   // 与桌面图标一致：快捷方式不带 .lnk/.url 后缀展示
   name.textContent = entry.name.replace(/\.(lnk|url)$/i, '');
+
+  // 同一批文件往往只有结尾的编号不同，截断时优先保留编号。
+  const parts = name.textContent.match(/^(.+?)([(（]?[0-9]{1,4}[章页节份版期次)）]?(?:\.[a-z0-9]{1,5})?)$/i);
+  if (parts) {
+    const stem = document.createElement('span');
+    stem.textContent = parts[1];
+    name.replaceChildren(stem, parts[2]);
+    name.classList.add('numbered');
+  }
 
   if (entry.pinned) {
     const badge = document.createElement('span');
@@ -240,6 +393,7 @@ function makeCell(entry, index) {
       suppressClick = false;
       return;
     }
+    const index = Number(cell.dataset.index);
     if (event.ctrlKey || event.metaKey) toggleSelect(entry, index);
     else if (event.shiftKey && anchorIndex >= 0) selectRange(anchorIndex, index);
     else selectSingle(entry, index);
@@ -253,7 +407,7 @@ function makeCell(entry, index) {
   cell.addEventListener('contextmenu', (event) => {
     event.preventDefault();
     // 右键没在选区里的格子：先把它变成当前选中（Windows 的习惯），操作作用于整个选区
-    if (!selection.has(entry.path)) selectSingle(entry, index);
+    if (!selection.has(entry.path)) selectSingle(entry, Number(cell.dataset.index));
     const items = [
       { key: 'open', label: isDirEntry(entry) ? '打开文件夹' : '打开' }
     ];
@@ -285,8 +439,12 @@ function makeCell(entry, index) {
       } else if (picked === 'reveal') {
         api.revealPath(entry.path);
       } else if (picked === 'pin') {
+        const stamp = closeStamp;
         const fresh = await api.pinItems(view.basketId, selectedEntries().map(e => e.path), !entry.pinned);
-        if (fresh) { view = fresh; homeView = fresh; render(); }
+        if (fresh && stamp === closeStamp && !closingMotion) {
+          view = homeView = { ...fresh, sourceKey };
+          render();
+        }
       } else if (picked === 'copy') {
         await copySelection();
       } else if (picked === 'trash') {
@@ -490,7 +648,7 @@ function attachRenameEditor(entry, cell) {
 // 弹窗开着时，资源管理器那边删掉/改名/加进来的，2 秒内跟上：取一次筐视图，变了就重画。
 // 主进程取视图时会顺手清掉"文件已不在"的登记。只在筐首页且窗口可见时轮询。
 setInterval(async () => {
-  if (!canLoadIcons || closingMotion) return;
+  if (closingMotion) return;
   if (!view || view.kind !== 'basket' || view !== homeView) return;
   if (document.querySelector('input.rename-editor')) return;   // 正在改名，别打断
   if (reorderDrag) return;                                     // 正在拖动换位，别把拖着的格子换掉
@@ -500,13 +658,11 @@ setInterval(async () => {
     const fresh = await api.basketGet(asked.basketId);
     // 期间弹窗收起或换了内容：
     // 这一拍的结果作废，别再拿它去比对/重画
-    if (!view || view !== asked || !fresh) return;
-    const paths = (a) => JSON.stringify((a.entries || []).map((entry) => [entry.path, entry.pinned]));
-    // 比对里加上 name：别处（设置面板）改了筐名，2 秒内标题与「⌂ 筐名」跟着刷新（C-1）。
-    // 仍在原来这一次请求里比，不新增轮询，叠不出请求循环。
-    if (fresh.name !== view.name || paths(view) !== paths(fresh)) {
-      view = fresh;
-      homeView = fresh;
+    if (closingMotion || view !== asked || !fresh) return;
+    // 只合并刷新字段，保留当前弹窗身份，旧预览不能套到新顺序上。
+    const next = { ...asked, name: fresh.name, entries: fresh.entries, previewIcons: null };
+    if (!samePage(asked, next)) {
+      view = homeView = next;
       render();
     }
   } catch (_) {
@@ -528,6 +684,7 @@ function playNav(direction) {
 }
 
 function render(navDirection) {
+  popupMotion.cancel();
   const title = view.kind === 'basket' ? view.name : (view.name || baseName(view.path || ''));
   el('title').textContent = title;
   document.title = 'DeskBasket · ' + title;
@@ -535,16 +692,22 @@ function render(navDirection) {
   const grid = el('grid');
   grid.classList.remove('nav-forward', 'nav-backward');
   iconObserver.disconnect();
-  const entries = view.entries || [];
+  if (navDirection) {
+    setSearch(false);
+    selection.clear();
+    anchorIndex = focusIndex = -1;
+  }
   const cells = document.createDocumentFragment();
-  for (let i = 0; i < entries.length; i += 1) cells.append(makeCell(entries[i], i));
+  view.entries?.forEach((entry, index) => cells.append(makeCell(entry, index)));
   grid.replaceChildren(cells);
+  if (navDirection) grid.scrollTop = 0;
 
   if (navDirection) playNav(navDirection);
 
+  document.body.classList.toggle('directory', view.kind === 'dir');
   const hasHome = homeView && view !== homeView;
   el('btnHome').style.display = hasHome ? '' : 'none';
-  el('btnHome').textContent = hasHome ? '⌂ ' + homeView.name : '';
+  el('btnHome').textContent = hasHome ? homeView.name : '';
   el('btnUp').disabled = !(view.kind === 'dir' && view.parent);
   el('btnUp').style.display = view.kind === 'dir' ? '' : 'none';
   // 「＋」两个视图都给：筐视图是加东西的菜单，dir 视图里就是"在这里新建文件夹/刷新"
@@ -553,18 +716,26 @@ function render(navDirection) {
     ? '添加文件 / 添加文件夹 / 新建文件夹（也可以直接把文件拖进窗口，或拖到 Dock 的文件夹图标上）'
     : '在这里新建文件夹（也可以把文件直接拖进这个窗口）';
 
+  if (searching) {
+    searchCells = Array.from(grid.children);
+    filterEntries();
+  } else updateContents();
+}
+
+function updateContents() {
+  const entries = currentEntries();
+  layoutStack();
   if (view.error) {
     setStatus(view.error, true);
     el('emptyTip').style.display = 'none';
     return;
   }
   el('emptyTip').style.display = entries.length ? 'none' : '';
-  el('emptyTip').textContent =
+  el('emptyTip').textContent = matches ? '没有匹配的文件或文件夹' :
     view.kind === 'basket'
       ? '这个筐还是空的：点上面的「＋」添加文件 / 新建文件夹，或者把文件直接拖进来 / 拖到 Dock 的文件夹图标上（文件会移动进筐的文件夹，原来那处不再保留）'
       : '这个文件夹是空的：把文件直接拖进来，或用上面的「＋」在这一层新建文件夹';
   // 条目数是标题旁的灰字（启动器风格）；脚栏只报消息（复制/删除/出错…），不占常驻文案
-  el('count').textContent = entries.length ? entries.length + ' 项' : '';
   setStatus('');
   applySelection();
   applyRoving();   // 格子刚重建完：把 roving tabindex 重新落到键盘光标那一格上（U-2）
@@ -573,8 +744,9 @@ function render(navDirection) {
 // ---------------------------------------------------------------- 导航
 
 async function navigate(target, direction) {
+  const stamp = closeStamp;
   const next = await api.popupNavigate(target);
-  if (!next) return;
+  if (!next || stamp !== closeStamp || closingMotion) return;
   view = next;
   render(direction === 'back' ? 'back' : 'forward');
 }
@@ -602,9 +774,9 @@ async function refreshView() {
     await reloadHome();
     return;
   }
-  const target = view.path;
-  const next = await api.popupNavigate(target);
-  if (!view) return;          // 等待期间弹窗被收起了
+  const asked = view;
+  const next = await api.popupNavigate(asked.path);
+  if (view !== asked || closingMotion) return;
   if (next) view = next;
   render();
 }
@@ -690,10 +862,7 @@ el('btnAdd').addEventListener('click', async (event) => {
   else if (picked === 'refresh') await refreshView();
 });
 function startClosing() {
-  canLoadIcons = false;
-  iconObserver.disconnect();
-  closingMotion ??= popupMotion.close(motionEnabled());
-  return closingMotion;
+  return closingMotion ??= popupMotion.close(motionEnabled());
 }
 
 function requestClose() {
@@ -705,13 +874,30 @@ function requestClose() {
 
 el('btnClose').addEventListener('click', requestClose);
 document.addEventListener('keydown', (event) => {
+  if (event.isComposing || event.keyCode === 229) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+    event.preventDefault();
+    toggleSearch(true);
+    return;
+  }
   if (event.key === 'Escape') {
-    requestClose();
+    if (searching) toggleSearch(false);
+    else requestClose();
     return;
   }
   if (closingMotion) return;
   // 正在改名时事件不往下走（startRename 里已经 stopPropagation，这里是双保险）
+  if (event.target === query) {
+    if (event.key === 'Enter' && currentEntries().length) openEntry(currentEntries()[0]);
+    if (event.key === 'ArrowDown') moveCursor(0);
+    return;
+  }
   if (event.target && event.target.tagName === 'INPUT') return;
+  if (searching && event.key === 'ArrowUp' && focusIndex === 0) {
+    event.preventDefault();
+    query.focus();
+    return;
+  }
 
   // 方向键 / Home / End 移动选区、Enter 打开（listbox 的键盘语义，U-2）。
   // 放在「只认筐视图」的早退之前：文件夹视图同样要能键盘走进子目录。
@@ -723,7 +909,7 @@ document.addEventListener('keydown', (event) => {
     const entries = currentEntries();
     if (!entries.length) return;
     event.preventDefault();
-    const cols = columnCount();          // ↑↓ 一次跳一行，←→ 一格一格走
+    const cols = fan ? -1 : columnCount();          // ↑↓ 一次跳一行，←→ 一格一格走
     const cursor = focusIndex < 0 ? 0 : focusIndex;
     let next = cursor;
     if (event.key === 'ArrowLeft') next = cursor - 1;
@@ -828,6 +1014,7 @@ function flipCells(grid, mutate) {
     if (rect.width || rect.height) before.set(node, rect);
   }
   mutate();
+  arrangeArc();
   if (!motionEnabled()) return;
   for (const [node, rect0] of before) {
     if (!node.isConnected) continue;
@@ -847,6 +1034,7 @@ function flipCells(grid, mutate) {
 // 目录视图没有换位这回事，所以不插空位——原格只淡淡"拎走"，影子照样跟着手。
 function liftCell(drag, event) {
   const grid = el('grid');
+  const cellRect = drag.cell.getBoundingClientRect();
   if (drag.canReorder) {
     const placeholder = document.createElement('div');
     placeholder.className = 'drag-placeholder';
@@ -855,9 +1043,8 @@ function liftCell(drag, event) {
     drag.at = [...grid.children].indexOf(drag.cell);          // 空位先落在原位（其余格子的下标）
     grid.insertBefore(placeholder, drag.cell);
   }
-  drag.cell.classList.add('dragging-source');               // 与上一步同一次布局：格子数不增不减
+  drag.cell.classList.add(drag.canReorder ? 'dragging-source' : 'dragging-copy');               // 与上一步同一次布局：格子数不增不减
 
-  const cellRect = drag.cell.getBoundingClientRect();
   const img = drag.cell.querySelector('img');
   const nameEl = drag.cell.querySelector('.name');
   const ghost = document.createElement('div');
@@ -869,8 +1056,7 @@ function liftCell(drag, event) {
   ghostImg.draggable = false;
   if (img) ghostImg.src = img.src;
   const ghostPlate = document.createElement('div');
-  ghostPlate.className = 'plate' + (skinOf(drag.entry) ? ' plain' : '');
-  ghostPlate.style.setProperty('--h', String(hueFor(drag.entry)));
+  ghostPlate.className = 'plate';
   ghostPlate.append(ghostImg);
   const ghostName = document.createElement('div');
   ghostName.className = 'name';
@@ -879,11 +1065,11 @@ function liftCell(drag, event) {
   ghost.append(card);
   document.body.append(ghost);
   // 影子上的"手握位置"：夹在格子矩形中带，别在边角上
-  drag.ghostDX = Math.min(Math.max(event.clientX - cellRect.left, 14), Math.max(cellRect.width / 2, 14));
+  drag.ghostDX = fan ? 24 : Math.min(Math.max(event.clientX - cellRect.left, 14), Math.max(cellRect.width / 2, 14));
   drag.ghostDY = Math.min(Math.max(event.clientY - cellRect.top, 14), Math.max(cellRect.height / 2, 14));
   drag.ghostW = ghost.offsetWidth;
   drag.ghostH = ghost.offsetHeight;
-  ghostPos.x = cellRect.left + drag.ghostDX;   // 影子先贴在原格上，随后被"拎"到手里
+  ghostPos.x = fan ? drag.startX : cellRect.left + drag.ghostDX;   // 影子先贴在原格上，随后被"拎"到手里
   ghostPos.y = cellRect.top + drag.ghostDY;
   ghostTarget.x = event.clientX;
   ghostTarget.y = event.clientY;
@@ -951,10 +1137,10 @@ function clearReorderDrag() {
     // 取消/交棒：占位框滑回原位、原格现身，格子们温柔归位
     flipCells(el('grid'), () => {
       drag.placeholder.remove();
-      drag.cell.classList.remove('dragging-source');
+      drag.cell.classList.remove('dragging-source', 'dragging-copy');
     });
   }
-  for (const cell of el('grid').children) cell.classList.remove('dragging-source');
+  if (drag) drag.cell.classList.remove('dragging-source', 'dragging-copy');
   retireGhost();
 }
 
@@ -972,7 +1158,7 @@ function armReorderDrag(event, entry, cell) {
     pointerId: event.pointerId,
     startX: event.clientX,
     startY: event.clientY,
-    canReorder: view.kind === 'basket',   // 目录视图：拎起来只为了"放进某个文件夹"
+    canReorder: view.kind === 'basket' && !matches,   // 目录视图：拎起来只为了"放进某个文件夹"
     active: false,     // 过了位移阈值、真在拖
     handedOff: false,  // 已交给 OS 拖拽（拖出弹窗）
     placeholder: null,
@@ -1090,12 +1276,12 @@ function reorderDragMove(event) {
   if (inside) {
     for (let i = 0; i < others.length; i += 1) {
       const box = others[i].getBoundingClientRect();
-      const passed =
+      const passed = fan ? event.clientY < box.top + box.height / 2 :
         event.clientY > box.bottom ||
         (event.clientY >= box.top && event.clientX > box.left + box.width / 2);
       if (!passed) { at = i; break; }
     }
-  } else if (event.clientY < rect.top) {
+  } else if (fan ? event.clientY > rect.bottom : event.clientY < rect.top) {
     at = 0;
   }
   if (at !== drag.at) {
@@ -1126,10 +1312,10 @@ async function reorderDragEnd(event) {
     if (drag.placeholder && drag.placeholder.isConnected) {
       flipCells(el('grid'), () => {
         drag.placeholder.remove();
-        cell.classList.remove('dragging-source');
+        cell.classList.remove('dragging-source', 'dragging-copy');
       });
     } else {
-      cell.classList.remove('dragging-source');
+      cell.classList.remove('dragging-source', 'dragging-copy');
     }
   };
   if (!active || handedOff || !cell.isConnected) {
@@ -1157,10 +1343,15 @@ async function reorderDragEnd(event) {
   }
   // 真换位：占位框与原格都交给 render 重建（await 的几毫秒里画面停在"拎着"的状态）；
   // 重画后影子飞进新格子、格子回弹落定
+  const stamp = closeStamp;
   const fresh = await api.reorderBasket(view.basketId, entry.path, slot);
+  if (stamp !== closeStamp || closingMotion) {
+    settle();
+    retireGhost();
+    return;
+  }
   if (fresh && fresh.kind === 'basket') {
-    view = fresh;
-    homeView = fresh;
+    view = homeView = { ...fresh, sourceKey };
     render();
     const landed = el('grid').querySelector(`[data-path="${CSS.escape(entry.path)}"]`);
     if (landed) {
@@ -1173,7 +1364,7 @@ async function reorderDragEnd(event) {
       retireGhost();   // 没找到落点格（理论上不会）：影子原地淡出
     }
   } else {
-    cell.classList.remove('dragging-source');   // 重排没成（理论上不该发生）：原格现身、影子淡出
+    cell.classList.remove('dragging-source', 'dragging-copy');   // 重排没成（理论上不该发生）：原格现身、影子淡出
     retireGhost();
   }
 }
@@ -1355,6 +1546,7 @@ let pendingSize = null;
 grip.addEventListener('pointerdown', (event) => {
   if (event.button !== 0 || !presentationId) return;
   event.preventDefault();
+  popupMotion.cancel();
   event.stopPropagation();
   gripDrag = {
     x: event.screenX,
@@ -1377,7 +1569,10 @@ grip.addEventListener('pointermove', (event) => {
     if (revision !== presentationId) return;
     const { width, height } = pendingSize;
     const geometry = await api.resizePopup(revision, width, height).catch(() => null);
-    if (geometry && revision === presentationId) popupMotion.setGeometry(geometry);
+    if (geometry && revision === presentationId) {
+      popupMotion.setGeometry(geometry);
+      layoutStack();
+    }
   });
 });
 const endGrip = (event) => {
@@ -1394,23 +1589,38 @@ grip.addEventListener('pointercancel', endGrip);
 
 // ---------------------------------------------------------------- 启动
 
+// 短时间复用同一页。每次仍用主进程的新清单检查顺序、固定状态、皮肤和可用性。
+let cachedPage;
+let releaseGrid;
+
+function samePage(a, b) {
+  return a && a.sourceKey === b.sourceKey && a.name === b.name && a.error === b.error &&
+    a.entries.length === b.entries.length && a.entries.every((item, i) => {
+      const next = b.entries[i];
+      return item.path === next.path && item.name === next.name && item.pinned === next.pinned &&
+        item.isDir === next.isDir && item.exists === next.exists && item.folderSkin === next.folderSkin;
+    });
+}
+
 async function showPayload(payload) {
   const stamp = ++closeStamp;
-  const restart = !view || sourceKey !== payload.sourceKey;
+  clearTimeout(releaseGrid);
+  const reuse = (!searching || closingMotion) && samePage(view || cachedPage, payload) && !reorderDrag && !document.querySelector('.rename-editor');
+  const reverse = Boolean(reuse && view && closingMotion);
+  cachedPage = null;
   presentationId = payload.presentationId;
   sourceKey = payload.sourceKey;
+  if (!reverse) setSearch(false);
+  layout = localStorage.getItem('basket-layout:' + sourceKey) || 'auto';
   view = payload;
   homeView = payload;
   closingMotion = null;
-  canLoadIcons = false;
-  selection = new Set();
+  selection.clear();
   anchorIndex = -1;
-  clearReorderDrag();   // 新内容把格子整个换掉了：上一场手势连影子一起清掉
+  clearReorderDrag();
   suppressClick = false;
-  iconSize = payload.iconSize || 48;
   document.body.classList.toggle('glass', payload.glass === true);
-  // 筐的主色（1.3 启动器式设计）：头部圆点、选中格、拖拽空位/插入线跟 Dock 上的筐色走；
-  // dir 视图/颜色缺失时**移掉**这个变量（设空串会让 CSS 的 var() 兜底失效），CSS 侧回落系统蓝
+  // 选中和拖拽保留文件筐的主色。
   const accent = payload.kind === 'basket' && typeof payload.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(payload.color)
     ? payload.color
     : '';
@@ -1418,17 +1628,30 @@ async function showPayload(payload) {
   else document.documentElement.style.removeProperty('--basket-accent');
   // 主题（#1）与减弱动画（#7）：主进程把结果塞进载荷，这一帧就用对
   document.body.classList.toggle('reduce-motion', payload.reduceMotion === true);
-  render();
-  const animate = motionEnabled();
-  popupMotion.prepare(payload.motion, animate, restart);
-  const ok = await api.popupPresent(payload.presentationId).catch(() => false);
-  if (!ok || stamp !== closeStamp || closingMotion) return;
-  await popupMotion.open(animate);
-  if (stamp !== closeStamp || closingMotion) return;
-  canLoadIcons = true;
-  for (const cell of el('grid').children) {
-    if (cell.__loadIcon) iconObserver.observe(cell);
+  popupMotion.setGeometry(payload.motion);
+  frame.style.setProperty('--icon-size', (payload.iconSize || 48) + 'px');
+  if (reuse) {
+    setStatus(payload.error || '', Boolean(payload.error));
+    for (const node of el('grid').querySelectorAll('.selected')) {
+      node.classList.remove('selected');
+      node.setAttribute('aria-selected', 'false');
+    }
+    applyRoving();
+  } else {
+    render();
   }
+  if (!reverse) {
+    stack.scrollTop = 0;
+    if (reuse) layoutStack();
+    else arrangeArc();
+  }
+  const animate = motionEnabled();
+  popupMotion.prepare(animate, !reverse);
+  const present = api.popupPresent(payload.presentationId).catch(() => false);
+  // 窗口已经在屏幕上时立即折返，不等下一次 IPC 往返。
+  if (reverse) void popupMotion.open(animate);
+  const ok = await present;
+  if (ok && stamp === closeStamp && !closingMotion && !reverse) void popupMotion.open(animate);
 }
 
 api.onPopupClosing(async (revision) => {
@@ -1438,7 +1661,15 @@ api.onPopupClosing(async (revision) => {
   if (stamp !== closeStamp) return;
   await api.popupExitFinished(revision).catch(() => false);
   if (stamp !== closeStamp) return;
-  el('grid').replaceChildren();
+  if (!searching && view === homeView && view?.sourceKey && !reorderDrag && !document.querySelector('.rename-editor')) {
+    cachedPage = view;
+  }
+  releaseGrid = setTimeout(() => {
+    cachedPage = null;
+    iconObserver.disconnect();
+    el('grid').replaceChildren();
+  }, cachedPage ? 4000 : 0);
+  setSearch(false);
   view = null;
   homeView = null;
   sourceKey = null;

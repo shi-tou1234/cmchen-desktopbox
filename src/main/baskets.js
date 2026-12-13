@@ -55,9 +55,6 @@ const MIN_WIDTH = 200;
 const MIN_HEIGHT = 140;
 const MAX_DIMENSION = 4000;
 
-const ITEM_OK = 'ok';
-const ITEM_MISSING = 'missing';
-
 function coerceDimension(value, fallback, minimum) {
   if (typeof value !== 'number' || !Number.isInteger(value)) return fallback;
   if (value < minimum) return minimum;
@@ -223,8 +220,6 @@ module.exports = {
   COLOR_RE,
   DEFAULT_HEIGHT,
   DEFAULT_WIDTH,
-  ITEM_MISSING,
-  ITEM_OK,
   MAX_DIMENSION,
   MIN_HEIGHT,
   MIN_WIDTH,

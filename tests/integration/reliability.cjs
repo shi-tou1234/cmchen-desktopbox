@@ -23,7 +23,17 @@ app.whenReady().then(async()=>{
  fs.writeFileSync(path.join(desktop,'ignore.tmp'),'skip');
  fs.writeFileSync(path.join(desktop,'single.png'),'image');
  const store=require(path.join(root,'src/main/store'));store.__setRootForTests(path.join(fixture,'config'));
- store.saveSettings({dock_auto_hide:false,dock_hotkey:'',music_viz:false,focus_fullscreen:false,low_memory:true,autostart:false,shortcuts_dir:desktop,basket_dir:bdir,dock_specials:[],dock_items:[shortcutFolder],baskets:[{id:'test',name:'资料',dir,items:[path.join(dir,'课件00.pdf')]},{id:'other',name:'待收',dir:path.join(bdir,'待收'),items:[]}]});
+ const samples = Number(process.env.DESKBASKET_BENCH_ITEMS);
+ const items = [path.join(dir,'课件00.pdf')];
+ if (samples) {
+   assert.ok(Number.isInteger(samples) && samples > 0 && samples <= 5000);
+   while (items.length < samples) {
+     const file = path.join(dir, 'item' + items.length + '.txt');
+     fs.writeFileSync(file, 'sample');
+     items.push(file);
+   }
+ }
+ store.saveSettings({dock_auto_hide:false,dock_hotkey:'',music_viz:false,focus_fullscreen:false,low_memory:true,autostart:false,shortcuts_dir:desktop,basket_dir:bdir,dock_specials:[],dock_items:[shortcutFolder],baskets:[{id:'test',name:'资料',dir,items},{id:'other',name:'待收',dir:path.join(bdir,'待收'),items:[]}]});
  require(path.join(root,'src/main/main'));
  const dock=await until(()=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='DeskBasket Dock'),'dock');await ready(dock);
  const call=(code)=>dock.webContents.executeJavaScript(code);
@@ -32,24 +42,80 @@ app.whenReady().then(async()=>{
    await until(() => call('Boolean(' + node + ')'), 'Dock 文件筐已经绘制');
    return call('(() => { const node = ' + node + '; const anchor = folderAnchor(node); node.el.click(); return anchor; })()');
  };
+ if (samples) {
+   await benchmarkPopup(clickBasket, samples);
+   return app.exit(0);
+ }
  const errors=[]; const hook=w=>w.webContents.on('console-message',(_,details)=>{if(details.level==='error')errors.push(details.message);});BrowserWindow.getAllWindows().forEach(hook);app.on('browser-window-created',(_,w)=>hook(w));
  assert.equal(await call('typeof window.deskbasket.openOrganizer'), 'undefined');
  pass('Dock 已移除一键整理入口');
  const pinA=path.join(dir,'课件00.pdf'),pinB=path.join(dir,'常用.txt');fs.writeFileSync(pinB,'pin');await call('window.deskbasket.addPathsToBasket("test",'+JSON.stringify([pinB])+')');
  let v=await call('window.deskbasket.pinItems("test",'+JSON.stringify([pinB])+',true)');assert.equal(v.entries[0].path,pinB);assert.equal(store.loadSettings().baskets.find(b=>b.id==='test').pinned[0],pinB);pass('常用固定排序与磁盘持久化');
  const dockBounds = dock.getContentBounds();
+ // 点击前就开始逐帧采样，避免跨进程轮询错过 420ms 的弹跳。
+ await call(`window.hopSample = new Promise(resolve => {
+   let refreshed = false;
+   const watch = () => {
+     const node = nodes.find(node => node.key === 'basket:test');
+     if (node?.hopAt) {
+       if (!refreshed) {
+         refreshed = true;
+         render(); // 固定排序刷新必须保留这次弹跳
+       } else {
+         const transform = getComputedStyle(node.el).transform;
+         if (transform !== 'none' && new DOMMatrixReadOnly(transform).m42 <= -HOP_LIFT * 0.6)
+           return resolve(folderAnchor(node));
+       }
+     }
+     requestAnimationFrame(watch);
+   };
+   requestAnimationFrame(watch);
+ }); true`);
  const icon = await clickBasket();
- const hopAnchor = await until(() => call(`(() => {
-   const node = nodes.find(node => node.key === 'basket:test');
-   if (!node?.hopAt) return null;
-   const transform = getComputedStyle(node.el).transform;
-   if (transform === 'none' || new DOMMatrixReadOnly(transform).m42 > -HOP_LIFT * 0.6) return null;
-   return folderAnchor(node);
- })()`), '文件筐图标出现与应用图标相同的向上弹跳');
+ const hopAnchor = await call('Promise.race([hopSample, new Promise(resolve => setTimeout(() => resolve(null), 3000))])');
+ assert.ok(hopAnchor, '文件筐图标出现与应用图标相同的向上弹跳');
  assert.deepEqual(hopAnchor, icon, '图标在空中时仍应使用原始位置作为面板接合点');
  pass('文件筐图标向上弹跳，面板接合点保持稳定');
  let popup=await until(()=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='DeskBasket · 资料'),'popup');await ready(popup);await sleep(600);assert.equal(await popup.webContents.executeJavaScript('document.querySelectorAll(".pin-badge").length'),1);await popup.webContents.capturePage().then(image=>fs.writeFileSync(path.join(outputDir,'pinned.png'),image.toPNG()));pass('生产弹窗显示固定星标');
  const popupFrame = code => popup.webContents.executeJavaScript(code);
+ const pickLayout = async mode => {
+   await popupFrame('el("btnLayout").click()');
+   const menu = await until(() => BrowserWindow.getAllWindows().find(w =>
+     w.isVisible() && w.webContents.getURL().includes('/menu.html')), '布局菜单');
+   await menu.webContents.executeJavaScript('rows.find(r => r.key === ' + JSON.stringify(mode) + ').el.click()');
+   await until(() => popupFrame('layout === ' + JSON.stringify(mode)), '应用布局');
+   assert.equal(await popupFrame("localStorage.getItem('basket-layout:' + sourceKey)"), mode);
+ };
+ assert.equal(await popupFrame('fan && stack.children[0].offsetTop > stack.children[1].offsetTop'), true);
+ await pickLayout('grid');
+ assert.equal(await popupFrame('columnCount()'), 2);
+ await pickLayout('auto');
+ assert.equal(await popupFrame('fan'), true);
+ pass('小筐从底部展开，布局菜单可切换并按筐记忆');
+ assert.deepEqual(await popupFrame(`(() => {
+   const original = view;
+   view = { ...view, entries: Array.from({ length: 120 }, (_, i) =>
+     ({name: '讲义第' + i + '章.PDF', path: 'sample-' + i})) };
+   render();
+   const columns = columnCount();
+   stack.scrollTop = stack.scrollHeight;
+   const offset = stack.scrollTop;
+   const key = (key, ctrlKey = false) => document.activeElement.dispatchEvent(
+     new KeyboardEvent('keydown', { key, ctrlKey, bubbles: true }));
+   key('f', true);
+   query.value = '11章 pdf';
+   query.dispatchEvent(new Event('input'));
+   const count = stack.childElementCount;
+   key('ArrowDown');
+   key('a', true);
+   const paths = selectedEntries().map(e => e.path);
+   key('Escape');
+   const restored = !searching && stack.scrollTop === offset && offset > 0 && stack.childElementCount === 120;
+   view = original;
+   render();
+   return [columns >= 4, count, paths, restored];
+ })()`), [true, 2, ['sample-11', 'sample-111'], true]);
+ pass('大筐自动展开网格，搜索只选匹配项，退出后恢复滚动位置');
  const popupBounds = popup.getContentBounds();
  const anchorX = await popupFrame("parseFloat(frame.style.getPropertyValue('--origin-x'))");
  const expectedBottom = Math.round(dockBounds.y + icon.top + 2);
@@ -70,7 +136,8 @@ app.whenReady().then(async()=>{
      const animation = frame.getAnimations().find(item => item.playState === 'running' && item.playbackRate < 0);
      if (animation && animation.currentTime < POPUP_OPEN_MS) {
        window.closingAnimation = animation;
-       resolve(true);
+       window.iconFlight = document.querySelector('.popup-flight')?.getAnimations()[0];
+       resolve(Boolean(window.iconFlight) && getComputedStyle(frame).transform === 'none');
      } else if (performance.now() < deadline) requestAnimationFrame(watch);
      else resolve(false);
    };
@@ -84,7 +151,10 @@ app.whenReady().then(async()=>{
    const animation = window.closingAnimation;
    const deadline = performance.now() + 500;
    const watch = () => {
-     if (animation.playbackRate > 0) resolve(true);
+     if (animation.playbackRate > 0) {
+       const icon = document.querySelector('.popup-flight')?.getAnimations()[0];
+       resolve(icon === window.iconFlight && icon.playbackRate > 0 && getComputedStyle(frame).transform === 'none');
+     }
      else if (performance.now() < deadline) requestAnimationFrame(watch);
      else resolve(false);
    };
@@ -95,7 +165,8 @@ app.whenReady().then(async()=>{
  await sleep(380);
  assert.equal(popup.isVisible(), true, '旧退场完成回调不能收掉重新打开的窗口');
  assert.equal(await popupFrame("getComputedStyle(document.querySelector('.popup-frame')).opacity"), '1');
- pass('弹窗实际退场过渡可被再次打开打断');
+ assert.equal(await popupFrame("document.querySelectorAll('.popup-flight, .popup-flight-source').length"), 0);
+ pass('面板位置固定，图标退场途中沿原轨道折返，结束后清场');
  await clickBasket('other');
  await until(async () => popup.isVisible() && await popupFrame('sourceKey === "basket:other"'), '换到另一个筐');
  assert.equal(await call('openFolderKey'), 'basket:other');
@@ -187,3 +258,55 @@ app.whenReady().then(async()=>{
  await sleep(6500);const metrics=app.getAppMetrics();pass('空闲进程与内存快照',{processes:metrics.map(m=>({pid:m.pid,type:m.type,memory:m.memory})),windows:BrowserWindow.getAllWindows().map(w=>w.getTitle())});
  fs.writeFileSync(path.join(outputDir,'integration-results.json'),JSON.stringify(output,null,2));require(path.join(root,'src/main/mouseState')).stop();require(path.join(root,'src/main/zorder')).stop();app.exit(0);
 }).catch(error=>{console.log('FAIL',error.stack);fs.writeFileSync(path.join(outputDir,'integration-results.json'),JSON.stringify({output,error:error.stack},null,2));app.exit(1);});
+
+// 设置 DESKBASKET_BENCH_ITEMS 后复用本测试的隔离桌面、生产窗口和点击入口。
+async function benchmarkPopup(click, count) {
+  const timer = setTimeout(() => app.exit(2), 60000);
+  await click();
+  const win = await until(() => BrowserWindow.getAllWindows().find(w =>
+    w.getTitle() === 'DeskBasket · 资料' && w.isVisible()), '首次显示');
+  const run = code => win.webContents.executeJavaScript(code);
+  const eventTime = event => new Promise(resolve => win.once(event, () => resolve(performance.now())));
+  await sleep(700);
+  const rounds = [];
+  for (let i = 0; i < 11; i++) {
+    const hidden = eventTime('hide');
+    const start = performance.now();
+    await run('el("btnClose").click()');
+    const close = (await hidden) - start;
+    await sleep(80);
+    const shown = eventTime('show');
+    const wall = Date.now();
+    const before = performance.now();
+    await click();
+    const open = (await shown) - before;
+    const first = await run(`new Promise(resolve => requestAnimationFrame(function sample() {
+      if (Number(getComputedStyle(frame).opacity) > 0) resolve(Date.now());
+      else requestAnimationFrame(sample);
+    }))`);
+    assert.equal(await run('el("grid").children.length'), count);
+    rounds.push({ open, first: first - wall, close });
+    await sleep(600);
+  }
+  let hides = 0;
+  win.on('hide', () => hides++);
+  await run(`window.probe = { gaps: [], scaled: 0 };
+    requestAnimationFrame(function check(t) {
+      if (probe.t) probe.gaps.push(t - probe.t);
+      probe.t = t;
+      if (getComputedStyle(frame).transform !== 'none') probe.scaled++;
+      requestAnimationFrame(check);
+    }); true`);
+  for (let i = 0; i < 12; i++) {
+    await click();
+    await sleep(42 + i % 3 * 10);
+    await click();
+    await sleep(60 + i % 4 * 12);
+  }
+  await sleep(400);
+  const stress = await run(`({ ...probe, opacity: getComputedStyle(frame).opacity,
+    leftovers: document.querySelectorAll('.popup-flight,.popup-flight-source').length })`);
+  const result = { count, rounds, stress: { ...stress, hides, visible: win.isVisible() } };
+  fs.writeFileSync(path.join(outputDir, 'benchmark.json'), JSON.stringify(result));
+  clearTimeout(timer);
+}

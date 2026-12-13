@@ -34,15 +34,20 @@ function addBasketPaths(basketId, paths) {
   return ipcRenderer.invoke('basket:add', { basketId, paths });
 }
 
+// 通道由预加载脚本固定，页面只能收到数据，不能接触 IPC 事件对象。
+function subscribe(channel) {
+  return handler => {
+    const listener = (_event, payload) => handler(payload);
+    ipcRenderer.on(channel, listener);
+    return () => ipcRenderer.removeListener(channel, listener);
+  };
+}
+
 contextBridge.exposeInMainWorld('deskbasket', {
   dockPaintReady: () => ipcRenderer.send('dock:paint-ready'),
   // 状态
   getState: () => ipcRenderer.invoke('state:get'),
-  onStateChanged: (handler) => {
-    const listener = (_event, payload) => handler(payload);
-    ipcRenderer.on('state:changed', listener);
-    return () => ipcRenderer.removeListener('state:changed', listener);
-  },
+  onStateChanged: subscribe('state:changed'),
 
   // 筐
   basketGet: (basketId) => ipcRenderer.invoke('basket:get', { basketId }),
@@ -72,21 +77,13 @@ contextBridge.exposeInMainWorld('deskbasket', {
   openSpecial: (id) => ipcRenderer.invoke('special:open', { id }),
   removeDockSpecial: (id) => ipcRenderer.invoke('dock:remove-special', { id }),
   // 主进程推来「图标换了」：回收站空/满翻转时现拉的新图（页面直接换 img.src）
-  onSpecialIconChanged: (handler) => {
-    const listener = (_event, payload) => handler(payload);
-    ipcRenderer.on('special:icon-changed', listener);
-    return () => ipcRenderer.removeListener('special:icon-changed', listener);
-  },
+  onSpecialIconChanged: subscribe('special:icon-changed'),
 
   // 天气：当前天气＋未来几天的那份快照（主进程每 15 分钟刷一次，页面只管画）
   getWeather: () => ipcRenderer.invoke('weather:get'),
   refreshWeather: () => ipcRenderer.invoke('weather:refresh'),
   openWeatherApp: () => ipcRenderer.invoke('weather:open-app'),
-  onWeatherChanged: (handler) => {
-    const listener = (_event, payload) => handler(payload);
-    ipcRenderer.on('weather:changed', listener);
-    return () => ipcRenderer.removeListener('weather:changed', listener);
-  },
+  onWeatherChanged: subscribe('weather:changed'),
   // 鼠标靠近 Dock 上的天气图标：在它上方浮出未来天气卡片（itemCenterX 是图标中心的窗口内横坐标）
   showWeatherCard: (itemCenterX) => ipcRenderer.invoke('weather:card-show', { itemCenterX }),
   hideWeatherCard: () => ipcRenderer.invoke('weather:card-hide'),
@@ -137,17 +134,9 @@ contextBridge.exposeInMainWorld('deskbasket', {
   // 拖上角改弹窗大小，主进程将面板底边保持在原图标处。
   resizePopup: (revision, width, height) => ipcRenderer.invoke('popup:resize', { revision, width, height }),
   // 主进程要收窗口时先通知渲染层播"收回"动画
-  onPopupClosing: (handler) => {
-    const listener = (_event, revision) => handler(revision);
-    ipcRenderer.on('popup:closing', listener);
-    return () => ipcRenderer.removeListener('popup:closing', listener);
-  },
+  onPopupClosing: subscribe('popup:closing'),
   // 复用同一个热窗口时，新内容从这里送进来（页面重画 + 再播一次展开动画）
-  onPopupData: (handler) => {
-    const listener = (_event, payload) => handler(payload);
-    ipcRenderer.on('popup:data', listener);
-    return () => ipcRenderer.removeListener('popup:data', listener);
-  },
+  onPopupData: subscribe('popup:data'),
   // 弹窗里把文件拖到筐外/Dock 的场景不需要；反向（往筐里加）走 basket:add（与 addPaths 同一个实现）
   addPathsToBasket: addBasketPaths,
 
@@ -167,16 +156,8 @@ contextBridge.exposeInMainWorld('deskbasket', {
   vizStatus: (status) => ipcRenderer.send('viz:status', { status }),
   vizLog: (text) => ipcRenderer.send('viz:log', { text: String(text || '') }),
   vizGrantState: (show) => ipcRenderer.send('viz:grant-state', { show: Boolean(show) }),
-  onVizBands: (handler) => {
-    const listener = (_event, payload) => handler(payload);
-    ipcRenderer.on('viz:bands', listener);
-    return () => ipcRenderer.removeListener('viz:bands', listener);
-  },
-  onVizStatus: (handler) => {
-    const listener = (_event, payload) => handler(payload);
-    ipcRenderer.on('viz:status', listener);
-    return () => ipcRenderer.removeListener('viz:status', listener);
-  },
+  onVizBands: subscribe('viz:bands'),
+  onVizStatus: subscribe('viz:status'),
   // 改名：开一个钉在 Dock 上方的小输入窗（Electron 没有 window.prompt，Dock 又收不到键盘）
   openRename: (payload) => ipcRenderer.invoke('rename:open', payload),
   commitRename: (value) => ipcRenderer.invoke('rename:commit', { value }),

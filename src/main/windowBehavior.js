@@ -40,12 +40,6 @@ const WINDOW_BEHAVIOR_PROFILES = {
   }
 };
 
-const WINDOW_BEHAVIOR_LABELS = {
-  floating: '浮动置顶（浮在其他窗口上方）',
-  normal: '普通窗口（可拖动、可缩放）',
-  desktop: '固定于桌面（不可拖动、不置顶）'
-};
-
 function normalizeWindowBehavior(value, fallback = 'normal') {
   const normalized = String(value || '').trim().toLowerCase();
   if (WINDOW_BEHAVIORS.has(normalized)) return normalized;
@@ -64,15 +58,9 @@ function modeFromSettings(settings = {}, fallback = 'normal') {
   return normalizeWindowBehavior(fallback);
 }
 
-function describeWindowBehavior(settings = {}, fallback = 'normal') {
-  return { ...WINDOW_BEHAVIOR_PROFILES[modeFromSettings(settings, fallback)] };
-}
-
 module.exports = {
-  WINDOW_BEHAVIOR_LABELS,
   WINDOW_BEHAVIOR_PROFILES,
   WINDOW_BEHAVIORS,
-  describeWindowBehavior,
   modeFromSettings,
   normalizeWindowBehavior
 };

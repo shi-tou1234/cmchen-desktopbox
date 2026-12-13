@@ -144,14 +144,12 @@ function createBehaviorWindow(behaviorName, options = {}) {
   return win;
 }
 
-// 天气悬浮卡片：鼠标靠近 Dock 上的天气图标时，在它上方浮出一张未来几天的小卡片。
-// 只读展示，所以不可聚焦（也不抢焦点）、不进任务栏，材质跟菜单一样自绘
-// （卡片要浮在任意画面之上，自己画的深/浅色底比让系统材质去糊背景更稳）。
-function createWeatherCardWindow(options = {}) {
-  const { width = 272, height = 250, x, y, title = 'DeskBasket 天气' } = options;
+// 这些窗口都由主进程定位。只接收尺寸、位置和标题，窗口权限由各自的配置决定。
+function createPanel({ width, height, x, y, title }, defaults, level, overrides = {}) {
   const win = new BrowserWindow({
-    width,
-    height,
+    width: width ?? defaults.width,
+    height: height ?? defaults.height,
+    title: title ?? defaults.title,
     ...(Number.isInteger(x) ? { x } : {}),
     ...(Number.isInteger(y) ? { y } : {}),
     frame: false,
@@ -161,28 +159,22 @@ function createWeatherCardWindow(options = {}) {
     minimizable: false,
     maximizable: false,
     movable: false,
-    focusable: false,   // 悬停提示不该把焦点从用户手上抢走
+    focusable: true,
     skipTaskbar: true,
-    alwaysOnTop: true,
-    title,
+    alwaysOnTop: Boolean(level),
     icon: APP_ICON,
     webPreferences: rendererPrefs(),
-    ...glassOptions(false)
+    ...glassOptions(false),
+    ...overrides
   });
-  win.setAlwaysOnTop(true, 'popup');
+  if (level) win.setAlwaysOnTop(true, level);
   win.setMenuBarVisibility?.(false);
-  // 菜单条藏起来不够：Electron 默认菜单的加速键（Ctrl+A 全选/Ctrl+R 刷新/F11…）仍然
-  // 活着且**抢在页面 keydown 之前**——弹窗里 Ctrl+A 全选失灵的真凶就是它。整个摘掉。
-  win.removeMenu?.();
+  win.removeMenu?.(); // 避免默认菜单快捷键抢走页面的 Ctrl+A 等按键
   return win;
 }
 
-function primaryWorkArea() {
-  return screen.getPrimaryDisplay().workArea;
-}
-
-function primaryBounds() {
-  return screen.getPrimaryDisplay().bounds;
+function createWeatherCardWindow(options = {}) {
+  return createPanel(options, { width: 272, height: 250, title: 'DeskBasket 天气' }, 'popup', { focusable: false });
 }
 
 function listDisplays() {
@@ -200,193 +192,37 @@ function listDisplays() {
 // setBounds 不受 resizable 影响）。
 
 function createPopupWindow(options = {}) {
-  const {
-    width = 480,
-    height = 460,
-    x,
-    y,
-    title = 'DeskBasket 文件夹'
-  } = options;
-  const win = new BrowserWindow({
-    width,
-    height,
-    ...(Number.isInteger(x) ? { x } : {}),
-    ...(Number.isInteger(y) ? { y } : {}),
-    frame: false,
-    show: false,
-    hasShadow: false,
-    // 缩放只走页面把手（见上），窗口本身不吃原生 resize 边
-    resizable: false,
-    maximizable: false,
-    minimizable: false,
-    movable: false,
-    focusable: true,
-    skipTaskbar: true,
-    alwaysOnTop: true,
-    title,
-    icon: APP_ICON,
-    webPreferences: rendererPrefs(),
-    ...glassOptions(false)
-  });
-  win.setAlwaysOnTop(true, 'floating');
-  win.setMenuBarVisibility?.(false);
-  // 菜单条藏起来不够：Electron 默认菜单的加速键（Ctrl+A 全选/Ctrl+R 刷新/F11…）仍然
-  // 活着且**抢在页面 keydown 之前**——弹窗里 Ctrl+A 全选失灵的真凶就是它。整个摘掉。
-  win.removeMenu?.();
-  return win;
+  return createPanel(options, { width: 480, height: 460, title: 'DeskBasket 文件夹' }, 'floating', { hasShadow: false });
 }
 
-// 音乐律动频谱（绘制窗）：Dock 图标行上方一条透明、鼠标穿透的频谱带。
-// 它**只画不采**——真实频谱由隔壁的抓取窗（createVizCaptureWindow）做 FFT 后推过来（见 viz.js）。
-// 关键几点：
-//   · transparent:true + 全透明底——带子本身由页面自绘，四周完全透出去，绝不糊成一块黑；
-//   · focusable:false + skipTaskbar:true——它是背景装饰，不抢焦点、不进任务栏 / Alt-Tab；
-//   · **不置顶**：跟常驻 Dock 一样是个普通窗口，主进程 show 完之后会把它压到桌面层
-//     （windowLayer.placeOnDesktopLayer）。屏保级置顶会让它压在一切应用之上，正是要修掉的毛病；
-//   · resizable:false / movable:false——位置大小由主进程按设置摆，页面不需要拖。
-// 用 glassOptions(false)（完全透明），不走系统材质——频谱要的是「浮在桌面壁纸上的一层光」，
-// 拿磨砂去糊背后的窗口反而脏。
-// **thickFrame:false 不能省**：transparent 窗口保留 WS_THICKFRAME 时，DWM 会沿窗口矩形
-// 描一圈原生边框——画布静音时是全空的，屏幕上就只剩那一圈"透明边框"（真机报障就是这个，
-// Dock 在 1.7.1 已经踩过并关掉了它，这里当时漏了）。
+// 律动窗不置顶，关闭原生厚边框以防透明区域出现 DWM 描边。后台也要持续绘制和采样。
 function createVizWindow(options = {}) {
-  const { width = 960, height = 130, x, y, title = 'DeskBasket 律动' } = options;
-  const win = new BrowserWindow({
-    width,
-    height,
-    ...(Number.isInteger(x) ? { x } : {}),
-    ...(Number.isInteger(y) ? { y } : {}),
-    frame: false,
+  return createPanel(options, { width: 960, height: 130, title: 'DeskBasket 律动' }, null, {
     thickFrame: false,
-    show: false,
     hasShadow: false,
-    resizable: false,
-    movable: false,
-    minimizable: false,
-    maximizable: false,
     focusable: false,
-    skipTaskbar: true,
-    title,
-    icon: APP_ICON,
-    webPreferences: rendererPrefs({
-      // 窗口被应用盖住 = 被当成后台页：默认会节流定时器、停掉绘制。频谱要一直"活着"，
-      // 不然露出来时是几秒前（甚至启动那一刻）的旧画面。
-      backgroundThrottling: false
-    }),
-    ...glassOptions(false)
+    webPreferences: rendererPrefs({ backgroundThrottling: false })
   });
-  win.setMenuBarVisibility?.(false);
-  win.removeMenu?.();
-  return win;
 }
 
-// 音乐律动抓取窗：Chromium 系统音频环回（loopback）就在这里跑——用 desktopCapturer 拿屏幕源、
-// getUserMedia(chromeMediaSource:'desktop') 抓到的是**整机外放**（QQ音乐/网易云/网页都算），
-// 直接喂 Web Audio AnalyserNode 做**真·逐频段 FFT**（MediaStream 是本页实时源，不受 file:// 那种
-// 跨源污染限制，所以拿得到数据——这正是之前 Blob 方案在预览窗里做的事，只是源换成系统环回）。
-// 与绘制窗分成两扇的原因：
-//   · 绘制窗必须 focusable:false + 鼠标穿透（压在一切之上还不吃点击），这种窗在 Chromium 里
-//     无法承载"授权/取流"所需的聚焦与（回退时的）用户手势；抓取窗要能在静默授权失败时
-//     显出一个可点的"授权"面板，所以它 focusable:true、不穿透。
-//   · 抓取窗常驻后台做 FFT，绝不能被 Chromium 的后台节流掐掉 → backgroundThrottling:false，
-//     且用 setInterval（不是 rAF）读频谱：窗口隐藏时 rAF 会停，setInterval 不停。
-// 用**独立 session 分区**（partition）：主进程只给这一个分区放行 'media' 权限，
-// 不动默认 session，避免把麦克风/桌面共享权限意外开放给其它任何窗口。
 function createVizCaptureWindow(options = {}) {
-  const { width = 320, height = 96, x, y, title = 'DeskBasket 律动授权' } = options;
-  const win = new BrowserWindow({
-    width,
-    height,
-    ...(Number.isInteger(x) ? { x } : {}),
-    ...(Number.isInteger(y) ? { y } : {}),
-    frame: false,
-    thickFrame: false,   // 同上：透明小面板不要原生厚边框，否则面板四周会多一圈描边
-    show: false,
+  return createPanel(options, { width: 320, height: 96, title: 'DeskBasket 律动授权' }, null, {
+    thickFrame: false,
     hasShadow: false,
-    resizable: false,
-    movable: false,
-    minimizable: false,
-    maximizable: false,
-    focusable: true,     // 需要能在静默失败时聚焦、接受一次"授权"点击
-    skipTaskbar: true,
-    alwaysOnTop: false,
-    title,
-    icon: APP_ICON,
-    backgroundColor: '#00000000',
-    transparent: true,
-    webPreferences: rendererPrefs({
-      backgroundThrottling: false,
-      partition: 'persist:deskbasket-vizcap'
-    })
+    // 只有抓取窗的独立分区放行 media，且需能聚焦以接受手动授权。
+    webPreferences: rendererPrefs({ backgroundThrottling: false, partition: 'persist:deskbasket-vizcap' })
   });
-  win.setMenuBarVisibility?.(false);
-  win.removeMenu?.();
-  return win;
 }
 
-// 改名输入窗：Electron 没有 window.prompt（调用会抛异常、把渲染进程卡住），
-// Dock 窗口又不可聚焦、收不到键盘，所以改名用一个钉在 Dock 上方的可聚焦小窗。
-// 不显示 name 之外的任何字段，输入完回车即提交。
 function createRenameWindow(options = {}) {
-  const { width = 320, height = 132, x, y, glass = true, title = 'DeskBasket 改名' } = options;
-  const win = new BrowserWindow({
-    width,
-    height,
-    ...(Number.isInteger(x) ? { x } : {}),
-    ...(Number.isInteger(y) ? { y } : {}),
-    frame: false,
-    show: false,
-    hasShadow: true,
-    resizable: false,
-    minimizable: false,
-    maximizable: false,
+  return createPanel(options, { width: 320, height: 132, title: 'DeskBasket 改名' }, 'floating', {
     movable: true,
-    focusable: true,
-    skipTaskbar: true,
-    alwaysOnTop: true,
-    title,
-    icon: APP_ICON,
-    webPreferences: rendererPrefs(),
-    ...glassOptions(glass)
+    ...glassOptions(options.glass ?? true)
   });
-  win.setAlwaysOnTop(true, 'floating');
-  win.setMenuBarVisibility?.(false);
-  // 菜单条藏起来不够：Electron 默认菜单的加速键（Ctrl+A 全选/Ctrl+R 刷新/F11…）仍然
-  // 活着且**抢在页面 keydown 之前**——弹窗里 Ctrl+A 全选失灵的真凶就是它。整个摘掉。
-  win.removeMenu?.();
-  return win;
 }
 
-// 右键菜单窗：自绘菜单要一个尺寸刚好的可聚焦小窗。
-// 不做系统材质——菜单要的是一直看得清，所以窗口全透明、底色由页面自己画。
 function createMenuWindow(options = {}) {
-  const { width = 220, height = 120, x, y, title = 'DeskBasket 菜单' } = options;
-  const win = new BrowserWindow({
-    width,
-    height,
-    ...(Number.isInteger(x) ? { x } : {}),
-    ...(Number.isInteger(y) ? { y } : {}),
-    frame: false,
-    show: false,
-    hasShadow: true,
-    resizable: false,
-    minimizable: false,
-    maximizable: false,
-    movable: false,
-    focusable: true,
-    skipTaskbar: true,
-    alwaysOnTop: true,
-    title,
-    icon: APP_ICON,
-    webPreferences: rendererPrefs(),
-    ...glassOptions(false)
-  });
-  win.setAlwaysOnTop(true, 'popup');
-  win.setMenuBarVisibility?.(false);
-  // 菜单条藏起来不够：Electron 默认菜单的加速键（Ctrl+A 全选/Ctrl+R 刷新/F11…）仍然
-  // 活着且**抢在页面 keydown 之前**——弹窗里 Ctrl+A 全选失灵的真凶就是它。整个摘掉。
-  win.removeMenu?.();
-  return win;
+  return createPanel(options, { width: 220, height: 120, title: 'DeskBasket 菜单' }, 'popup');
 }
 
 module.exports = {
@@ -401,7 +237,5 @@ module.exports = {
   glassEnabled,
   glassOptions,
   listDisplays,
-  loadPage,
-  primaryBounds,
-  primaryWorkArea
+  loadPage
 };

@@ -190,14 +190,7 @@ async function renderBasketCandidates() {
 
 function render() {
   loading = true;
-  el('accent').innerHTML = '';
-  for (const [key, label] of Object.entries(ACCENT_LABELS)) {
-    const option = document.createElement('option');
-    option.value = key;
-    option.textContent = label;
-    el('accent').append(option);
-  }
-  el('accent').value = settings.accent_mode;
+  fillSelect('accent', ACCENT_LABELS, settings.accent_mode);
   el('iconSize').value = settings.icon_size;
   fillSelect('folderSkin', FOLDER_SKIN_LABELS, settings.folder_skin || 'kimi');
   el('dockEnabled').checked = settings.dock_enabled;
@@ -388,77 +381,36 @@ async function push(patch, message) {
   } catch (error) { render(); flash(String(error.message || error)); }
 }
 
-el('accent').addEventListener('change', (event) => {
-  push({ accent_mode: event.target.value }, '磨砂模式已切换');
-});
-el('themeMode').addEventListener('change', (event) => {
-  push({ theme_mode: event.target.value }, '配色主题已切换');
-});
-el('reduceMotion').addEventListener('change', (event) => {
-  push({ reduce_motion: event.target.checked }, event.target.checked ? '已减弱动画' : '动画已恢复');
-});
-el('idleRelease').addEventListener('change', (event) => {
-  push(
-    { idle_release: event.target.checked },
-    event.target.checked ? '已开启空闲释放（闲置的弹窗会被关掉，省内存）' : '已关闭空闲释放（弹窗一直留在内存里，重开更快）'
-  );
-});
-el('musicViz').addEventListener('change', (event) => {
-  push(
-    { music_viz: event.target.checked },
-    event.target.checked ? '音乐律动已开启（放了音乐底部就会跳）' : '音乐律动已关闭'
-  );
-});
-el('vizStyle').addEventListener('change', (event) => {
-  push({ viz_style: event.target.value }, '频谱造型已切换');
-});
-el('vizTheme').addEventListener('change', (event) => {
-  push({ viz_theme: event.target.value }, '频谱配色已切换');
-});
-el('vizWidth').addEventListener('change', (event) => {
-  push({ viz_width: event.target.value }, '频谱宽度已更新');
-});
-el('vizPosition').addEventListener('change', (event) => {
-  push({ viz_position: event.target.value }, '频谱位置已更新');
-});
-el('vizAlign').addEventListener('change', (event) => {
-  push({ viz_align: event.target.value }, '频谱对齐已更新');
-});
-el('vizReflect').addEventListener('change', (event) => {
-  push({ viz_reflect: event.target.checked }, event.target.checked ? '已显示倒影' : '已隐藏倒影');
-});
-el('dockDisplay').addEventListener('change', (event) => {
-  const raw = event.target.value;
-  const value = raw === 'primary' || raw === 'mouse' ? raw : Number(raw);
-  push({ dock_display: value }, 'Dock 已换到所选显示器');
-});
-el('iconSize').addEventListener('change', (event) => {
-  push({ icon_size: Number(event.target.value) }, '文件夹弹窗图标大小已更新');
-});
-el('folderSkin').addEventListener('change', (event) => {
-  push(
-    { folder_skin: event.target.value },
-    event.target.value === 'kimi' ? '文件夹图标已换成 Kimicon（下次打开文件夹生效）' : '文件夹图标已换回系统图标'
-  );
-});
-el('dockEnabled').addEventListener('change', (event) => {
-  push({ dock_enabled: event.target.checked }, event.target.checked ? 'Dock 已显示' : 'Dock 已隐藏');
-});
-el('dockIconSize').addEventListener('change', (event) => {
-  push({ dock_icon_size: Number(event.target.value) }, 'Dock 图标大小已更新');
-});
-el('dockAlways').addEventListener('change', (event) => {
-  push(
-    { dock_auto_hide: !event.target.checked },
-    event.target.checked ? 'Dock 改为常驻显示' : 'Dock 改为自动收起'
-  );
-});
-el('dockMagnify').addEventListener('change', (event) => {
-  push({ dock_magnify: Number(event.target.value) }, '悬停放大程度已更新');
-});
-el('dockBottomGap').addEventListener('change', (event) => {
-  push({ dock_bottom_gap: Number(event.target.value) }, 'Dock 离底边的距离已更新');
-});
+function bindSetting(id, key, message, convert = value => value) {
+  const input = el(id);
+  input.addEventListener('change', () => {
+    const raw = input.type === 'checkbox' ? input.checked : input.value;
+    push({ [key]: convert(raw) }, typeof message === 'function' ? message(raw) : message);
+  });
+}
+
+bindSetting('accent', 'accent_mode', '磨砂模式已切换');
+bindSetting('themeMode', 'theme_mode', '配色主题已切换');
+bindSetting('reduceMotion', 'reduce_motion', on => on ? '已减弱动画' : '动画已恢复');
+bindSetting('idleRelease', 'idle_release', on => on
+  ? '已开启空闲释放（闲置的弹窗会被关掉，省内存）' : '已关闭空闲释放（弹窗一直留在内存里，重开更快）');
+bindSetting('musicViz', 'music_viz', on => on ? '音乐律动已开启（放了音乐底部就会跳）' : '音乐律动已关闭');
+bindSetting('vizStyle', 'viz_style', '频谱造型已切换');
+bindSetting('vizTheme', 'viz_theme', '频谱配色已切换');
+bindSetting('vizWidth', 'viz_width', '频谱宽度已更新');
+bindSetting('vizPosition', 'viz_position', '频谱位置已更新');
+bindSetting('vizAlign', 'viz_align', '频谱对齐已更新');
+bindSetting('vizReflect', 'viz_reflect', on => on ? '已显示倒影' : '已隐藏倒影');
+bindSetting('dockDisplay', 'dock_display', 'Dock 已换到所选显示器',
+  raw => raw === 'primary' || raw === 'mouse' ? raw : Number(raw));
+bindSetting('iconSize', 'icon_size', '文件夹弹窗图标大小已更新', Number);
+bindSetting('folderSkin', 'folder_skin', value => value === 'kimi'
+  ? '文件夹图标已换成 Kimicon（下次打开文件夹生效）' : '文件夹图标已换回系统图标');
+bindSetting('dockEnabled', 'dock_enabled', on => on ? 'Dock 已显示' : 'Dock 已隐藏');
+bindSetting('dockIconSize', 'dock_icon_size', 'Dock 图标大小已更新', Number);
+bindSetting('dockAlways', 'dock_auto_hide', on => on ? 'Dock 改为常驻显示' : 'Dock 改为自动收起', on => !on);
+bindSetting('dockMagnify', 'dock_magnify', '悬停放大程度已更新', Number);
+bindSetting('dockBottomGap', 'dock_bottom_gap', 'Dock 离底边的距离已更新', Number);
 
 // 唤出热键：失焦或回车后提交，空值关闭。
 el('dockHotkey').addEventListener('change', async () => {
@@ -633,6 +585,7 @@ async function refreshAutostart() {
 async function refresh() {
   const state = await api.getState();
   settings = state.settings;
+  renderRuntime(state);
   displays = state.displays || [];
   weatherState = await api.getWeather().catch(() => null);
   render();
@@ -641,6 +594,7 @@ async function refresh() {
 el('btn-close').addEventListener('click', () => api.closeWindow());
 api.onStateChanged((payload) => {
   settings = payload.settings;
+  renderRuntime(payload);
   if (payload.displays) displays = payload.displays;
   render();
 });
@@ -674,11 +628,9 @@ setInterval(refreshMemory, 5000);
 })();
 
 for (const [id, key] of [['focusManual', 'focus_manual'], ['focusFullscreen', 'focus_fullscreen'], ['lowMemory', 'low_memory']]) {
-  el(id).addEventListener('change', event => push({ [key]: event.target.checked }));
+  bindSetting(id, key);
 }
 function renderRuntime(state) {
   el('focusStatus').textContent = state.focus?.active ? '专注模式已启用；退出全屏或关闭手动专注后恢复。' : '专注模式待命';
   el('hotkeyStatus').textContent = state.hotkey?.registered ? ' 已注册：' + state.hotkey.key : (settings?.dock_hotkey ? ' 注册失败或冲突，请更换组合键。' : ' 已关闭。');
 }
-api.onStateChanged(renderRuntime);
-api.getState().then(renderRuntime);

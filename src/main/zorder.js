@@ -12,7 +12,7 @@
 // 同一时刻由外部进程直接 SetWindowPos(dock, HWND_TOPMOST) 是成功的——OS 层没问题，
 // 坏的是 Electron 的内部账本。（最终处置是常驻模式整个停用下沉，见 applyDockLayerMode。）
 //
-// 做法与 keyHold / mouseState 同一套路：常驻一个 PowerShell 小循环（Add-Type 只编译一次），
+// 与 mouseState 共用 DeskBasketState，缺少可执行文件时由 PowerShell 编译同一份源码。
 // 主进程往 stdin 写一行命令、它回一行结果，往返是毫秒级，不会像每次现起进程那样重付编译开销。
 //
 // 协议（纯行式，双向）：
@@ -23,73 +23,12 @@
 // 起不来 / 非 Windows / 报数过期：调用方按"这路不通"处理（setDockTopmost 里 Electron 那次
 // 调用仍然会发，两条路互为兜底）。协议与解析全部是纯函数，可直接单测。
 
-const { spawn } = require('node:child_process');
-const fs = require('node:fs');
-const path = require('node:path');
-
-// 固定字面量：不按 PATH 挑可执行文件（与 keyHold / mouseState / windowLayer 一致）
-const POWERSHELL_EXE = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+const { spawnStateHelper } = require('./platform');
 
 const MARKER = 'DESKBASKET_Z ';
 const LINE_FRESH_MS = 3000;   // 超过这么久没收到任何行 = 进程大概率死了
 const CMD_TIMEOUT_MS = 3000;  // 一条命令发出这么久没回音 = 当失败（不无限等）
 const IDLE_STOP_MS = 30000;   // 松手后再过这么久收进程（与 keyHold 同一取舍）
-
-const SCRIPT = `
-$ErrorActionPreference = 'Stop'
-
-$sig = @'
-using System;
-using System.Runtime.InteropServices;
-
-public static class DeskBasketZ {
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-
-    [DllImport("user32.dll")]
-    public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-
-    [DllImport("kernel32.dll")]
-    public static extern uint GetLastError();
-
-    public static string Handle(long hwnd, bool top) {
-        IntPtr h = (IntPtr)hwnd;
-        // HWND_TOPMOST(-1) / HWND_NOTOPMOST(-2)；NOMOVE|NOSIZE|NOACTIVATE，只动 z 序
-        IntPtr after = top ? (IntPtr)(-1) : (IntPtr)(-2);
-        bool ok = SetWindowPos(h, after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
-        int style = GetWindowLong(h, -20);
-        string tail = ((style & 0x8) != 0) ? "1" : "0";
-        if (ok) { return "OK " + tail; }
-        return "ERR " + GetLastError() + " " + tail;
-    }
-}
-'@
-Add-Type -TypeDefinition $sig
-
-[Console]::Out.WriteLine('${MARKER}READY')
-[Console]::Out.Flush()
-
-while ($true) {
-    $line = [Console]::In.ReadLine()
-    if ($null -eq $line) { break }
-    $line = $line.Trim()
-    $parts = $line -split ' '
-    if ($parts.Count -ne 2) { continue }
-    $top = $false
-    if ($parts[0] -eq 'TOP') { $top = $true }
-    elseif ($parts[0] -ne 'UNTOP') { continue }
-    $hwnd = [long]0
-    try { $hwnd = [long]$parts[1] } catch { $hwnd = 0 }
-    if ($hwnd -le 0) { continue }
-    try {
-        $result = [DeskBasketZ]::Handle($hwnd, $top)
-    } catch {
-        $result = 'ERR -1 0'
-    }
-    [Console]::Out.WriteLine('${MARKER}' + $result)
-    [Console]::Out.Flush()
-}
-`;
 
 // 主进程 → 子进程的一条命令。纯函数：只负责拼字符串，便于单测
 function commandLine(hwnd, on) {
@@ -175,28 +114,10 @@ function ensureRunning() {
     idleTimer = null;
   }
   if (child) return true;
-  if (process.platform !== 'win32' || !fs.existsSync(POWERSHELL_EXE)) return false;
+  if (process.platform !== 'win32') return false;
   let proc;
   try {
-    const packagedHelper = path.join(process.resourcesPath || '', 'native', 'DeskBasketState.exe');
-    const helper = fs.existsSync(packagedHelper) ? packagedHelper : path.resolve(__dirname, '../../native/DeskBasketState.exe');
-    const native = fs.existsSync(helper);
-    proc = spawn(
-      native ? helper : POWERSHELL_EXE,
-      native ? ['zorder'] : [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-EncodedCommand',
-        Buffer.from(SCRIPT, 'utf16le').toString('base64')
-      ],
-      {
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'ignore'],
-        env: { ...process.env, DESKBASKET_PARENT_PID: String(process.pid) }
-      }
-    );
+    proc = spawnStateHelper('zorder');
   } catch (_) {
     return false;
   }

@@ -93,8 +93,32 @@ test('自动专注遵循已知全屏报告，未知状态不错误唤出',()=>{
 });
 
 test('异步旧筐快照不能复活已移走的条目',()=>{
- const old={id:'b',items:['C:/gone.txt']},current={id:'b',items:[],dir:''};const c=vm.createContext({findBasket:()=>current,basketScanCache:new Map(),basketfiles:files,fs,path,sameItemList:()=>true});vm.runInContext(source('basketView'),c);assert.equal(c.basketView(old).entries.length,0);assert.equal(c.basketView(old).items.length,0);
+ const old={id:'b',items:['C:/gone.txt']},current={id:'b',items:[],dir:''};const c=vm.createContext({findBasket:()=>current,basketScanCache:new Map(),basketfiles:files,fs,path});vm.runInContext(source('basketView'),c);assert.equal(c.basketView(old).entries.length,0);assert.equal(c.basketView(old).items.length,0);
 });
 test('读取拒绝访问不会自动清除文件登记',()=>{
- const b={id:'b',dir:'root',items:['root/locked.txt']};const c=vm.createContext({findBasket:()=>b,basketScanCache:new Map(),basketfiles:files,basketModel:baskets,path,fs:{readdirSync:()=>['locked.txt'],statSync:p=>{if(p==='root')return {mtimeMs:1};const e=Error('denied');e.code='EACCES';throw e;}},sameItemList:()=>false});vm.runInContext(source('basketView'),c);assert.equal(c.basketView(b).items.length,1);assert.equal(c.basketView(b).entries[0].exists,false);
+ const b={id:'b',dir:'root',items:['root/locked.txt']};const c=vm.createContext({findBasket:()=>b,basketScanCache:new Map(),basketfiles:files,basketModel:baskets,path,fs:{readdirSync:()=>['locked.txt'],statSync:p=>{if(p==='root')return {mtimeMs:1};const e=Error('denied');e.code='EACCES';throw e;}}});vm.runInContext(source('basketView'),c);assert.equal(c.basketView(b).items.length,1);assert.equal(c.basketView(b).entries[0].exists,false);
+});
+
+test('文件篮扫描只读一次条目，热开校验目录和清单，离线时不清登记', () => {
+  const basket = { id: 'b', dir: 'root', items: ['one'] };
+  let reads = 0;
+  const io = {
+    readdirSync(dir) { if (dir === 'offline') throw Error('offline'); },
+    statSync(item) {
+      if (item === basket.dir) return { mtimeMs: 42 };
+      reads++;
+      if (basket.dir === 'offline') throw Object.assign(Error('missing'), { code: 'ENOENT' });
+      return { isDirectory: () => false };
+    }
+  };
+  const ctx = vm.createContext({ findBasket: () => basket, basketScanCache: new Map(), fs: io, path });
+  vm.runInContext(source('basketView'), ctx);
+  ctx.basketView(basket);
+  ctx.basketView(basket);
+  assert.equal(reads, 1);
+  basket.items[0] = 'two';
+  assert.equal(ctx.basketView(basket).entries[0].path, 'two');
+  basket.dir = 'offline';
+  assert.equal(ctx.basketView(basket).entries[0].exists, false);
+  assert.equal(reads, 3);
 });

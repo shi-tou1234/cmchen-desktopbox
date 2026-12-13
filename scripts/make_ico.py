@@ -4,8 +4,7 @@
 按不透明内容的包围盒紧裁、补成正方形画布，再用 Pillow 落成 16..256 的多尺寸 ico
 （最大一档 Pillow 自动用 PNG 压缩帧，小尺寸用 BMP 帧，Windows 全都认）。
 
-旧的 scripts/gen_icon.py 是按矢量逻辑现场画图的老路子（PySide6），图样已被
-图标.png 取代；改图标以后走本脚本：python scripts/make_ico.py
+改图标就换 assets/图标.png，然后跑：python scripts/make_ico.py
 """
 
 from collections import deque

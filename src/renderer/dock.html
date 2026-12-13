@@ -54,10 +54,9 @@
     height: 16px;
     max-width: calc(var(--icon) + 22px);
     padding: 0 6px;
-    border-radius: 8px;
-    font-size: 11px;
-    line-height: 16px;
-    font-weight: 500;
+    border-radius: 99px;
+    font: 500 11.5px/16px "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
+
     color: var(--text);
     text-align: center;
     white-space: nowrap;
@@ -108,33 +107,42 @@
     .dock-item.leaving { transition: none; }
   }
 
-  /* 筐的叠放预览（1.4.0）：筐色底板上 2×2 摆前 4 个条目缩略 + 数量角标。
-     底板色由 JS 按 --tint（筐主色）染色；角标压在右下角，仿手机文件夹。 */
+  /* 与启动器共用浅色边光，应用图标保留自己的轮廓。 */
   .dock-stack {
+    --columns: 2;
     position: relative;
-    width: calc(var(--icon) * 0.94);
-    height: calc(var(--icon) * 0.94);
-    border-radius: 22%;
+    width: calc(var(--icon) * .94);
+    height: calc(var(--icon) * .94);
+    flex: none;
+    border-radius: 25%;
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: calc(var(--icon) * 0.035);
-    padding: calc(var(--icon) * 0.09);
-    background:
-      linear-gradient(150deg,
-        color-mix(in srgb, var(--tint, #e8973a) 88%, #ffffff) 0%,
-        color-mix(in srgb, var(--tint, #e8973a) 92%, #22314d) 100%);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.4),
-      inset 0 0 0 1px rgba(255, 255, 255, 0.14),
-      0 3px 8px rgba(0, 0, 0, 0.35);
+    grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+    grid-template-rows: repeat(var(--columns), minmax(0, 1fr));
+    gap: calc(var(--icon) * .035);
+    padding: calc(var(--icon) * .095);
+    background: linear-gradient(145deg, #ffffff38, #ffffff0a), #27304183;
+    box-shadow: inset 0 0 0 1px #ffffff35, inset 0 1px #ffffff57, 0 3px 9px #0b10253d;
+    transition: opacity 120ms ease;
+  }
+  .dock-stack.dense { --columns: 3; }
+  .dock-stack.open { opacity: .45; }
+  .dock-stack img { transition: transform 110ms ease-out, opacity 110ms ease-out; }
+  .dock-stack.open img { transform: translateY(-28%); opacity: .35; }
+  body.reduce-motion .dock-stack, body.reduce-motion .dock-stack img { transition: none; }
+  body.reduce-motion .dock-stack.open img { transform: none; }
+  @media (prefers-reduced-motion: reduce) {
+    .dock-stack, .dock-stack img { transition: none; }
+    .dock-stack.open img { transform: none; }
+  }
+  @media (prefers-color-scheme: light) {
+    .dock-stack { background: linear-gradient(145deg, #ffffffcc, #e8efff8f); }
   }
   .dock-stack img {
     width: 100%;
     height: 100%;
-    object-fit: contain;
-    border-radius: 14%;
-    background: rgba(255, 255, 255, 0.22);
-    padding: calc(var(--icon) * 0.015);
+    min-width: 0;
+    min-height: 0;
+    filter: drop-shadow(0 1px 1px #0b12213b);
   }
   /* 悬空条目（1.4.0）：文件已经不在了——整格灰显，名字行上墙（dock-caption 的药丸底），右键可清理 */
   .dock-item.missing { opacity: 0.45; }

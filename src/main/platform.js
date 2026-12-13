@@ -19,4 +19,26 @@ function defaultBasketDir() {
   return path.join(os.homedir(), 'DeskBasket');
 }
 
-module.exports = { IS_WIN, IS_MAC, IS_LINUX, defaultBasketDir };
+// 开发与打包共用同一份协议。缺少已编译助手时从源码编译，避免维护两套 Win32 实现。
+// Electron 的 fs 能读取 asar 内的 C# 文件，外部 PowerShell 不能直接按路径读取。
+function spawnStateHelper(mode, dockHandle = '0') {
+  const fs = require('node:fs');
+  const { spawn } = require('node:child_process');
+  const env = { ...process.env, DESKBASKET_PARENT_PID: String(process.pid), DESKBASKET_MOUSE_DOCK: dockHandle };
+  const options = { windowsHide: true, stdio: [mode === 'mouse' ? 'ignore' : 'pipe', 'pipe', 'ignore'], env };
+  const helpers = [
+    process.resourcesPath && path.join(process.resourcesPath, 'native', 'DeskBasketState.exe'),
+    path.resolve(__dirname, '../../native/DeskBasketState.exe')
+  ];
+  const helper = helpers.find(file => file && fs.existsSync(file));
+  if (helper) return spawn(helper, [mode], options);
+
+  env.DESKBASKET_SOURCE = fs.readFileSync(path.join(__dirname, '../native/DeskBasketState.cs'), 'utf8');
+  env.DESKBASKET_MODE = mode;
+  return spawn('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-Command',
+    'Add-Type -TypeDefinition $env:DESKBASKET_SOURCE -ErrorAction Stop; [Program]::Main([string[]]@($env:DESKBASKET_MODE))'
+  ], options);
+}
+
+module.exports = { IS_WIN, IS_MAC, IS_LINUX, defaultBasketDir, spawnStateHelper };
