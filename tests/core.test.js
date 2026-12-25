@@ -564,26 +564,54 @@ test('上级目录正确', () => {
   assert.strictEqual(filebrowse.parentOf(sub), path.join(dir, 'a'));
 });
 
-test('列目录：目录排前面，文件其次', () => {
+test('列目录：目录排前面，文件其次', async () => {
   const dir = tmpdir();
   makeLinks(dir, ['b.txt']);
   fs.mkdirSync(path.join(dir, 'a_dir'));
-  const result = filebrowse.listEntries(dir);
+  const result = await filebrowse.listEntries(dir);
   assert.strictEqual(result.error, null);
   assert.deepStrictEqual(result.entries.map((e) => e.name), ['a_dir', 'b.txt']);
   assert.strictEqual(result.entries[0].isDir, true);
 });
 
-test('目录不存在给中文提示，不崩', () => {
-  const result = filebrowse.listEntries(path.join(tmpdir(), '并不存在'));
+test('目录不存在给中文提示，不崩', async () => {
+  const result = await filebrowse.listEntries(path.join(tmpdir(), '并不存在'));
   assert.strictEqual(result.error, filebrowse.ERROR_NOT_FOUND);
   assert.deepStrictEqual(result.entries, []);
 });
 
-test('对文件调用列目录会提示不是目录', () => {
+test('对文件调用列目录会提示不是目录', async () => {
   const dir = tmpdir();
   const [file] = makeLinks(dir, ['a.txt']);
-  assert.strictEqual(filebrowse.listEntries(file).error, filebrowse.ERROR_NOT_DIR);
+  assert.strictEqual((await filebrowse.listEntries(file)).error, filebrowse.ERROR_NOT_DIR);
+});
+
+test('异步列目录只查询链接，限制并发并跳过失效链接', async () => {
+  let active = 0, peak = 0, calls = 0;
+  const io = {
+    async readdir() {
+      return Array.from({ length: 41 }, (_, index) => ({
+        name: String(index),
+        isDirectory: () => false,
+        isSymbolicLink: () => index > 0
+      }));
+    },
+    async stat(file) {
+      calls++;
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setImmediate(resolve));
+      active--;
+      if (path.basename(file) === '5') throw new Error('dangling link');
+      return { isDirectory: () => path.basename(file) === '2' };
+    }
+  };
+  const result = await filebrowse.listEntries('fixture', io);
+  assert.strictEqual(result.error, null);
+  assert.strictEqual(calls, 40);
+  assert.ok(peak > 1 && peak <= 8);
+  assert.strictEqual(result.entries.length, 40);
+  assert.strictEqual(result.entries[0].name, '2');
+  assert.ok(!result.entries.some(entry => entry.name === '5'));
 });
 
 test('分批：2500 项也切得动', () => {

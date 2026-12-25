@@ -1,7 +1,7 @@
 'use strict';
 
 // 文件浏览纯逻辑：面包屑、上一级、目录列举、分批。
-// 只读：只用 fs.readdirSync(withFileTypes)，绝不创建/删除/改名/写属性。
+// 只读：用 withFileTypes 列目录，绝不创建/删除/改名/写属性。
 // 所有异常都转成中文提示返回，不往上抛。
 
 const fs = require('node:fs');
@@ -58,41 +58,35 @@ function errorText(error) {
   return ERROR_UNREADABLE.replace('%s', error.errno ?? '未知');
 }
 
-// 单个条目读不到（权限/链接失效）就跳过它，不影响整个目录的展示
-function listEntries(target) {
+// Electron 主进程用异步版本，慢盘和网络目录不占住窗口的消息循环。
+// 普通条目用 Dirent 自带类型，只对链接额外查询，避免同时投递几千次 stat。
+async function listEntries(target, io = fs.promises) {
   if (!target) return { entries: [], error: ERROR_NOT_FOUND };
-  let stat;
   try {
-    stat = fs.statSync(target);
-  } catch (error) {
-    return { entries: [], error: errorText(error) };
-  }
-  if (!stat.isDirectory()) return { entries: [], error: ERROR_NOT_DIR };
-
-  let dirents;
-  try {
-    dirents = fs.readdirSync(target, { withFileTypes: true });
-  } catch (error) {
-    return { entries: [], error: errorText(error) };
-  }
-
-  const entries = [];
-  for (const dirent of dirents) {
-    let isDir = dirent.isDirectory();
-    if (dirent.isSymbolicLink()) {
-      try {
-        isDir = fs.statSync(path.join(target, dirent.name)).isDirectory();
-      } catch (_) {
-        continue;
+    const dirents = await io.readdir(target, { withFileTypes: true });
+    const entries = new Array(dirents.length);
+    const links = [];
+    for (const [index, dirent] of dirents.entries()) {
+      const full = path.join(target, dirent.name);
+      const entry = { name: dirent.name, path: full, isDir: dirent.isDirectory() };
+      if (dirent.isSymbolicLink()) links.push({ index, entry });
+      else entries[index] = entry;
+    }
+    let cursor = 0;
+    async function resolveLinks() {
+      while (cursor < links.length) {
+        const { index, entry } = links[cursor++];
+        try {
+          entry.isDir = (await io.stat(entry.path)).isDirectory();
+          entries[index] = entry;
+        } catch (_) { /* 跳过已失效或无权访问的链接 */ }
       }
     }
-    entries.push({
-      name: dirent.name,
-      path: path.join(target, dirent.name),
-      isDir
-    });
+    await Promise.all(Array.from({ length: Math.min(8, links.length) }, resolveLinks));
+    return { entries: sortEntries(entries.filter(Boolean)), error: null };
+  } catch (error) {
+    return { entries: [], error: errorText(error) };
   }
-  return { entries: sortEntries(entries), error: null };
 }
 
 function chunked(sequence, size = CHUNK_SIZE) {
