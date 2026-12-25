@@ -2337,7 +2337,7 @@ function pinnedEntries(basket, entries) {
     .sort((a, b) => Number(b.pinned) - Number(a.pinned));
 }
 
-function popupDataFor(kind, payload = {}) {
+async function popupDataFor(kind, payload = {}) {
   if (kind === 'basket') {
     const basket = findBasket(payload.id);
     if (!basket) return null;
@@ -2352,7 +2352,7 @@ function popupDataFor(kind, payload = {}) {
     };
   }
   if (kind === 'dir') {
-    const listing = filebrowse.listEntries(payload.path);
+    const listing = await filebrowse.listEntries(payload.path);
     if (listing.error) return { kind, name: path.basename(payload.path) || payload.path, path: payload.path, entries: [], error: listing.error };
     return {
       kind,
@@ -2365,9 +2365,11 @@ function popupDataFor(kind, payload = {}) {
 }
 
 // 重新取一份当前弹窗的内容：往筐里加了东西之后，页面会用 popup:refresh 重新读数据
-function rebuildPopupPayload() {
+async function rebuildPopupPayload() {
   if (!popupSource || !popupPayload) return popupPayload;
-  const fresh = popupDataFor(popupSource.kind, popupSource.payload);
+  const source = popupSource;
+  const fresh = await popupDataFor(source.kind, source.payload);
+  if (source !== popupSource || !popupPayload) return null;
   if (fresh) popupPayload = { ...popupPayload, ...fresh, previewIcons: null };
   return popupPayload;
 }
@@ -2381,6 +2383,8 @@ function rebuildPopupPayload() {
 //              由 canEnterPopupDir / rememberPopupDir 维护（见 popup:navigate）。
 // 调用场景（只读核实）：popup.js 的 open/reveal 只作用于当前视图的条目（筐条目或
 // 正在浏览的目录的子项），dock.js 的 open/reveal 只作用于 dock_items —— 都覆盖得住。
+let popupOpenRequest = 0;
+let popupNavigation = 0;
 let popupBrowseDirs = new Set();   // 走过的目录（basketfiles.keyOf 键）
 let popupSessionDir = '';          // 当前所在目录（dir 视图），用于"上溯一格"的相邻判断
 
@@ -2508,6 +2512,7 @@ function closeFolderPopup(reason = '?') {
     console.log(`[popup] 已钉住，忽略自动收起（${reason}）`);
     return;
   }
+  if (!['换内容', 'blur', 'away'].includes(reason)) popupOpenRequest++;
   if (!popupKey) return;
   console.log(`[popup] 收起（${reason}）`);
   popupPinned = false;
@@ -2675,10 +2680,11 @@ function cancelPopupBlurClose() {
   popupBlurTimer = null;
 }
 
-function openFolderPopup(kind, payload, anchor, dockKey) {
+async function openFolderPopup(kind, payload, anchor, dockKey) {
   const t0 = Date.now();
-  const data = popupDataFor(kind, payload);
-  if (!data) return null;
+  const request = ++popupOpenRequest;
+  const data = await popupDataFor(kind, payload);
+  if (!data || request !== popupOpenRequest) return null;
   // 打开就先把全局鼠标状态问起来：PowerShell 编译要几百毫秒，等到"鼠标离开"那一步再起就晚了
   mouseState.ensureRunning();
   popupExternalDrag = false;
@@ -2760,7 +2766,7 @@ function openFolderPopup(kind, payload, anchor, dockKey) {
   return win;
 }
 
-function toggleFolderPopup(kind, payload, anchor, dockKey = null) {
+async function toggleFolderPopup(kind, payload, anchor, dockKey = null) {
   cancelPopupBlurClose();
   const key = popupKeyFor(kind, payload);
   console.log(`[popup] toggle kind=${kind} key=${key} 现有=${popupKey} 窗口=${Boolean(popupWindow)}`);
@@ -2768,7 +2774,7 @@ function toggleFolderPopup(kind, payload, anchor, dockKey = null) {
     closeFolderPopup('再点一次');
     return { open: false };
   }
-  return { open: Boolean(openFolderPopup(kind, payload, anchor, dockKey)) };
+  return { open: Boolean(await openFolderPopup(kind, payload, anchor, dockKey)) };
 }
 
 // ------------------------------------------------------------------ 窗口：右键菜单
@@ -3569,10 +3575,10 @@ function registerIpc() {
     cancelPopupBlurClose();
     const dirTarget = dirTargetForShortcut(target);
     if (dirTarget) {
-      const result = toggleFolderPopup('dir', { path: dirTarget }, anchor, 'p:' + target);
+      const result = await toggleFolderPopup('dir', { path: dirTarget }, anchor, 'p:' + target);
       return { opened: result.open ? 'popup' : 'none' };
     }
-    if (popupWindow) closeFolderPopup('点开了别的条目');
+    closeFolderPopup('点开了别的条目');
     const error = await shell.openPath(target);
     return { opened: 'app', ok: !error, error: error || '' };
   });
@@ -3724,7 +3730,7 @@ function registerIpc() {
 
   // 弹窗内导航：进入子目录 / 返回上级。窗口不动，磨砂背景也不变。
   // 先返回文件列表，由页面按可见区域请求 Shell 图标。
-  ipcMain.handle('popup:navigate', (event, { path: target } = {}) => {
+  ipcMain.handle('popup:navigate', async (event, { path: target } = {}) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win !== popupWindow || !popupKey || !target) return null;
     // 归属闸门（SEC-2）：只许在会话走过的地方与本就归属的目录之间上/下一格
@@ -3732,7 +3738,12 @@ function registerIpc() {
       console.log(`[popup] 拒绝对归属外目录的浏览：${target}`);
       return null;
     }
-    const listing = filebrowse.listEntries(target);
+    // 换弹窗或快速连点时，慢目录的旧结果不能改写当前会话。
+    const session = popupBrowseDirs;
+    const request = ++popupNavigation;
+    const listing = await filebrowse.listEntries(target);
+    if (request !== popupNavigation || session !== popupBrowseDirs || win !== popupWindow ||
+        win.isDestroyed() || !popupKey || !canEnterPopupDir(target)) return null;
     const entries = withFolderSkins(listing.entries || []);
     if (!listing.error) rememberPopupDir(target);   // 真走过去了才记进会话（SEC-2）
     return {

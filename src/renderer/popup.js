@@ -743,10 +743,12 @@ function updateContents() {
 
 // ---------------------------------------------------------------- 导航
 
+let navigationId = 0;
 async function navigate(target, direction) {
+  const request = ++navigationId;
   const stamp = closeStamp;
   const next = await api.popupNavigate(target);
-  if (!next || stamp !== closeStamp || closingMotion) return;
+  if (!next || request !== navigationId || stamp !== closeStamp || closingMotion) return;
   view = next;
   render(direction === 'back' ? 'back' : 'forward');
 }
@@ -786,6 +788,7 @@ el('btnUp').addEventListener('click', () => {
 });
 el('btnHome').addEventListener('click', () => {
   if (homeView) {
+    navigationId++;
     const leaving = view !== homeView;
     view = homeView;
     render(leaving ? 'back' : undefined);
