@@ -7,7 +7,7 @@
 ```
 src/main/        Electron 主进程（Node 环境）：窗口、IPC、文件、系统集成
 src/renderer/    渲染层（浏览器环境）：每个窗口一个页面 + 若干脚本
-tests/           纯逻辑单测（node --test，不启动 Electron）
+tests/           Node 单测与 integration/ 下的 Electron 集成测试
 scripts/         启动器、图标生成、取证小工具（不参与打包）
 assets/          图标资源：应用图标 + folders/ 下 12 张 Kimicon 文件夹插画（打包时按 package.json 的 files 带上）
 ```
@@ -28,7 +28,7 @@ assets/          图标资源：应用图标 + folders/ 下 12 张 Kimicon 文�
 | `baskets.js` / `basketfiles.js` | 筐的数据模型 / 文件搬运管线（保护集、跨卷回退） | 纯逻辑，有单测 |
 | `folderskins.js` | 弹窗里文件夹的外观：把 12 款 Kimicon 分给各文件夹（同窗口不重款、分过的不再变） | 纯逻辑，有单测；图片在 `assets/folders/`，账本存 `settings.folder_skins` |
 | `mouseState.js` | 全局鼠标状态：原生助手报回来的 `held` / `overDesktop`（是否正拖着东西、是否停在桌面） | 复用同一个侦察进程，物理像素转 DIP；桌面根窗口判定在原生助手里，这里只解析协议；旧按住热键链路已移除 |
-| `zorder.js` / `windowLayer.js` | 置顶 / 桌面层摆放（SetWindowPos） | 通过一次性 PowerShell |
+| `zorder.js` / `windowLayer.js` | 置顶 / 桌面层摆放（SetWindowPos） | 置顶助手与鼠标侦察共用原生程序 |
 | `shellIcons.js` | 快捷方式解析、图标抽取（不带小箭头） | 有缓存 |
 | `weather.js` | 天气取数（Open-Meteo）与城市解析 | 纯逻辑 + 网络 |
 | `theme.js` | 深浅色判定（按壁纸亮度） | |
@@ -40,14 +40,19 @@ assets/          图标资源：应用图标 + folders/ 下 12 张 Kimicon 文�
 `winFactory` 这些 main 里的东西。用 `createXxxController({ ... })` 显式传进去，模块自己不
 去摸全局，测试和阅读都不会被隐式依赖绊住。
 
-窗口呈现由 `popupPresentation.js` 管理。主进程保留文件筐浏览会话和文件操作，呈现模块负责协调首帧、关闭超时和请求版本。目录与排序结果先返回列表，页面按可见区域请求 Shell 图标。Dock 上报图标在布局中的位置，`dockmodel.js` 将接合点换算到所属屏幕。`popupMotion.js` 用一条可反向的动画时间线驱动面板变换和透明度。Windows 磨砂由无渲染进程的原生窗口提供。底层只在面板停稳后显示，并在开始收起、换筐或销毁时退出。开合期间由同色的半透明背景过渡。
+### 文件夹弹窗
+
+- `popupPresentation.js` 管理首帧、关闭超时和呈现版本。`main.js` 按入口区分待打开请求，再次点击取消。目录异步列举，旧会话和过期导航的结果不再写入当前视图。
+- 图钉状态随本次打开的载荷传递。默认固定时停用离开轮询，取消固定后恢复失焦与离开检测。菜单、预览、改名、拖放期间保护当前视图。
+- `popupMotion.js` 用可反向的时间线驱动图标飞行与面板透明度。玻璃底色、文字与边缘高光由同一透明窗口绘制。Windows 仅在布局改变时更新窗口区域，留出面板上方的空白供其他应用接收点击与拖放。
+- 渲染层从当前列表筛选拖出路径。主进程核对窗口、呈现版本和文件归属，复用缓存图标，将文件交给系统拖放。拖出结束后不清理原件。
 
 ## 三、渲染层
 
 | 文件 | 页面 | 负责 |
 |---|---|---|
 | `dock.html/.js` | Dock 窗口 | 图标排布、悬停放大、拖放接收、右键菜单 |
-| `popup.html/.js` | 文件夹弹窗 | 网格、选中、拖拽、空格预览 |
+| `popup.html/.js` | 文件夹弹窗 | 自动布局、网格、列表、扇形、搜索、多选拖放、空格预览 |
 | `settings.html/.js` | 设置 | 所有设置项（含音乐律动的造型/配色/位置） |
 | `preview.html/.js` | 预览窗 | 图片/文本/音视频 + 音频频谱 |
 | `viz.html` | 频谱绘制窗 | 只有一块 canvas |
@@ -83,10 +88,11 @@ assets/          图标资源：应用图标 + folders/ 下 12 张 Kimicon 文�
 - `tests/ipc-symmetry.test.js` 扫的是 **`src/main/` 下所有 .js（除 preload.js）**，所以把 IPC
   拆到新模块不会漏检；新增通道照样会被比对。
 - `dockmodel` / `store` / `baskets` 这些纯逻辑模块直接 `require` 测。
-- 主进程里依赖 Electron 的部分不做单测，靠 `node --check`（语法）+ 真机冒烟。
+- `npm run test:integration` 验证隔离目录里的真实窗口与 IPC。系统拖出在 `startDrag` 入口检查文件清单，实际投递需用支持多选的目标应用复测。
+- `npm run test:startup` 在 Windows 上检查 Dock 启动时序与原生合成结果。
 
 
-## 六、1.7.0 可靠性与性能边界
+## 六、可靠性与性能边界
 
 - 文件落地管线串行排他创建目标。同盘普通文件使用硬链接后移除源名称；目录和跨盘文件复制、流式 SHA-256 校验后才移除源。符号链接/联接点不走递归复制删除。
 - 主进程统一拒绝重叠的筐文件操作。异步预览重新获取当前筐，避免旧快照复活已移走的条目。

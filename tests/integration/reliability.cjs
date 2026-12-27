@@ -20,6 +20,11 @@ app.whenReady().then(async()=>{
  const shortcutFolder = path.join(desktop, '项目文件夹');
  for(const d of [desktop,dir,shortcutFolder])fs.mkdirSync(d,{recursive:true});app.setPath('desktop',desktop);
  fs.writeFileSync(path.join(dir,'课件00.pdf'),'existing-item');
+ const uploadFile = path.join(shortcutFolder, '上传样本.txt');
+ fs.writeFileSync(uploadFile, 'local-only');
+ const secondFile = path.join(shortcutFolder, '上传样本2.txt');
+ fs.writeFileSync(secondFile, 'second');
+ fs.writeFileSync(path.join(shortcutFolder, '其他.txt'), 'exclude');
  fs.writeFileSync(path.join(desktop,'ignore.tmp'),'skip');
  fs.writeFileSync(path.join(desktop,'single.png'),'image');
  const store=require(path.join(root,'src/main/store'));store.__setRootForTests(path.join(fixture,'config'));
@@ -78,6 +83,33 @@ app.whenReady().then(async()=>{
  pass('文件筐图标向上弹跳，面板接合点保持稳定');
  let popup=await until(()=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='DeskBasket · 资料'),'popup');await ready(popup);await sleep(600);assert.equal(await popup.webContents.executeJavaScript('document.querySelectorAll(".pin-badge").length'),1);await popup.webContents.capturePage().then(image=>fs.writeFileSync(path.join(outputDir,'pinned.png'),image.toPNG()));pass('生产弹窗显示固定星标');
  const popupFrame = code => popup.webContents.executeJavaScript(code);
+ const isPinned = () => popupFrame('el("btnKeep").getAttribute("aria-pressed") === "true"');
+ async function unpin() {
+   assert.equal(await isPinned(), true);
+   await popupFrame('el("btnKeep").click()');
+   await until(async () => !await isPinned(), '恢复自动收起');
+ }
+ async function checkDrag(file, expected = [file]) {
+   const original = popup.webContents.startDrag;
+   let drag;
+   try {
+     // 仅拦截最后一步系统拖放，测试不触碰真实桌面或上传到外部网站。
+     popup.webContents.startDrag = data => { drag = data; };
+     await unpin();
+     await popupFrame(`(() => {
+       const cell = [...stack.children].find(node => node.dataset.path === ${JSON.stringify(file)});
+       cell.dispatchEvent(new PointerEvent('pointerdown', {button:0, buttons:1, bubbles:true}));
+       document.dispatchEvent(new PointerEvent('pointermove', {clientX:innerWidth/2, clientY:panelTop()-6, buttons:1, bubbles:true}));
+     })()`);
+     await until(() => drag, '系统拖出文件');
+     assert.deepEqual(drag.files ?? [drag.file], expected);
+     assert.equal(drag.icon.isEmpty(), false);
+     assert.equal(await isPinned(), true);
+     assert.ok(expected.every(item => fs.existsSync(item)));
+   } finally {
+     if (!popup.isDestroyed()) popup.webContents.startDrag = original;
+   }
+ }
  const pickLayout = async mode => {
    await popupFrame('el("btnLayout").click()');
    const menu = await until(() => BrowserWindow.getAllWindows().find(w =>
@@ -179,7 +211,12 @@ app.whenReady().then(async()=>{
  await popup.webContents.executeJavaScript('reloadHome()');await popup.webContents.executeJavaScript('document.dispatchEvent(new KeyboardEvent("keydown",{key:"a",ctrlKey:true,bubbles:true}));if(selectedEntries().length<2)throw Error("全选失败");selectRange(0,1);if(selectedEntries().length!==2)throw Error("Shift选择失败");');pass('真实渲染层Ctrl+A和Shift多选仍按路径工作');
  await popup.webContents.executeJavaScript('selection=new Set(['+JSON.stringify(renamed.path)+']);moveOutSelection()');assert.equal(fs.existsSync(renamed.path),false);const movedBack=path.join(desktop,'常用改名.txt');assert.equal(fs.readFileSync(movedBack,'utf8'),'pin');pass('真实渲染层右键移出按字符串路径执行');await call('window.deskbasket.addPathsToBasket("test",'+JSON.stringify([movedBack])+')');
 
- const safe=await popup.webContents.executeJavaScript('window.deskbasket.dragOutItem("test",'+JSON.stringify(renamed.path)+')');await sleep(800);assert.equal(safe.originalRetained,true);assert.equal(fs.existsSync(renamed.path),true);pass('拖出状态通知不回收或删除源文件');
+ await popupFrame('reloadHome()');
+ await checkDrag(renamed.path);
+ pass('从文件筐拖出时固定窗口并保留原件');
+ await popupFrame('selectRange(0,1)');
+ await checkDrag(renamed.path, [pinA, renamed.path]);
+ pass('从选中项拖出整个选区，按弹窗顺序传递');
  await popupFrame('el("btnClose").click()');await sleep(6000);assert.equal(popup.isDestroyed(),true);pass('低内存模式关闭5秒后释放弹窗');
  await call('window.deskbasket.toggleFolder({kind:"basket",id:"test"},60)');popup=await until(()=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='DeskBasket · 资料'),'cold reopen');await ready(popup);assert.ok(await popup.webContents.executeJavaScript('document.querySelectorAll(".cell").length')>=2);pass('释放后冷开正常');await popupFrame('el("btnClose").click()');
  await until(() => !popup.isVisible(), '正常结束退场');
@@ -190,6 +227,10 @@ app.whenReady().then(async()=>{
  await clickBasket();
  await until(() => popup.isVisible(), '磨砂展开复用原窗口');
  await until(() => popupFrame("!document.body.classList.contains('popup-moving')"), '开场动画结束');
+ if (process.platform === 'win32') {
+   assert.ok(popup.__popupShape?.y > 0, '透明区让给下方网页');
+   assert.equal(popup.__popupShape.y, await popupFrame('panelTop()'));
+ }
  assert.equal(BaseWindow.getAllWindows().some(w => w.getTitle() === 'DeskBasket · 磨砂底层'), false);
  await popup.webContents.capturePage().then(image => fs.writeFileSync(path.join(outputDir, 'folder-acrylic-open.png'), image.toPNG()));
  const hiddenAt = new Promise(resolve => popup.once('hide', () => resolve(Date.now())));
@@ -205,9 +246,36 @@ app.whenReady().then(async()=>{
  assert.equal(await call('openFolderKey'), null);
  pass('磨砂配色使用同一个窗口，Esc 当场启动退场', { closeMs });
 
+ const browse = require(path.join(root, 'src/main/filebrowse'));
+ const listEntries = browse.listEntries;
+ let resume;
+ try {
+   browse.listEntries = () => new Promise(resolve => { resume = resolve; });
+   const toggleDir = () => call('window.deskbasket.toggleFolder({ kind:"dir", path:' + JSON.stringify(shortcutFolder) + '},60)');
+   const slowOpen = toggleDir();
+   await until(() => resume, '慢目录开始加载');
+   assert.deepEqual(await toggleDir(), { open:false });
+   resume({ entries:[], error:null });
+   assert.deepEqual(await slowOpen, { open:false });
+   assert.equal(popup.isVisible(), false);
+   pass('再次点击取消慢目录，迟到的结果不再打开弹窗');
+ } finally {
+   browse.listEntries = listEntries;
+ }
+
  await call(`nodes.find(node => node.key === ${JSON.stringify('p:' + shortcutFolder)}).el.click()`);
  await until(() => call(`Boolean(nodes.find(node => node.key === ${JSON.stringify('p:' + shortcutFolder)})?.hopAt)`), '目录快捷入口弹跳');
  await until(() => popup.isVisible() && popup.getTitle() === 'DeskBasket · 项目文件夹', '目录快捷入口打开');
+ await until(() => popupFrame('view?.kind === "dir" && !document.body.classList.contains("popup-moving")'), '目录展开');
+ await checkDrag(uploadFile);
+ pass('从普通目录拖出也固定窗口并保留原件');
+ await popupFrame(`toggleSearch(true); query.value = '上传样本'; query.dispatchEvent(new Event('input'));
+   moveCursor(0); document.dispatchEvent(new KeyboardEvent('keydown',{key:'a',ctrlKey:true,bubbles:true}));`);
+ await checkDrag(uploadFile, [uploadFile, secondFile]);
+ await popupFrame('toggleSearch(false);selectRange(0,1)');
+ const outside = await popupFrame('currentEntries()[2].path');
+ await checkDrag(outside);
+ pass('普通目录全选只拖出搜索匹配项，拖动选区外的文件只传单项');
  await popupFrame('el("btnClose").click()');
  await until(() => !popup.isVisible(), '关闭目录快捷入口');
  pass('Dock 上的目录快捷入口也复用弹跳反馈');
@@ -232,6 +300,19 @@ app.whenReady().then(async()=>{
  await until(() => popup.isVisible(), '失焦回归打开弹窗');
  try {
    screen.getCursorScreenPoint = () => ({ x: -10000, y: -10000 });
+   mouse.poll = () => ({ active: true, known: true, held: false, at: Date.now() });
+   const revision = await popupFrame('presentationId');
+   assert.equal(await call('window.deskbasket.togglePopupKeepOpen(' + revision + ')'), false);
+   assert.equal(await popupFrame('api.togglePopupKeepOpen(presentationId - 1)'), false);
+   await popupFrame('el("btnFind").click(); query.value="课件"; query.dispatchEvent(new Event("input")); moveCursor(0)');
+   popup.emit('blur');
+   await sleep(1300);
+   assert.equal(popup.isVisible(), true);
+   assert.ok(!popup.__popupShape, '进入全高搜索后恢复整个窗口的点击区域');
+   assert.equal(await isPinned(), true);
+   assert.deepEqual(await popupFrame('[presentationId, query.value, selectedEntries().map(e=>e.path)]'), [revision, "课件", [pinA]]);
+   pass('默认固定，失焦和光标离开后保留搜索和选择，拒绝其他窗口或旧页面更改');
+   await unpin();
    mouse.poll = () => ({ active: true, known: true, held: true, at: Date.now() });
    popup.emit('blur');
    await sleep(280);

@@ -120,6 +120,9 @@ contextBridge.exposeInMainWorld('deskbasket', {
   popupPresent: (revision) => ipcRenderer.invoke('popup:present', revision),
   popupExitFinished: (revision) => ipcRenderer.invoke('popup:exit-finished', revision),
   popupClose: revision => ipcRenderer.invoke('popup:close', revision),
+  togglePopupKeepOpen: revision => ipcRenderer.invoke('popup:toggle-keep-open', revision),
+  onPopupKeepOpen: subscribe('popup:keep-open'),
+  popupContentTop: (revision, top) => ipcRenderer.send('popup:content-top', { revision, top }),
   // 有东西正拖在弹窗上（dragover→true，拖出窗口或放下→false）：拖拽期间主进程不自动收弹窗
   popupDragState: (dragging) =>
     ipcRenderer.send('popup:drag-state', { dragging: Boolean(dragging) }),
@@ -145,7 +148,6 @@ contextBridge.exposeInMainWorld('deskbasket', {
   pinItems: (basketId, paths, pinned) => ipcRenderer.invoke('basket:pin', { basketId, paths, pinned }),
   // 空格预览 QuickLook（1.4.0）
   previewOpen: (payload) => ipcRenderer.invoke('preview:open', payload),
-  dragOutItem: (basketId, path) => ipcRenderer.invoke('basket:drag-out', { basketId, path }),
   previewRead: (payload) => ipcRenderer.invoke('preview:read', payload),
   // 音频律动频谱：取音频字节给渲染层做 Blob（只对预览窗放行，见主进程 preview:media）
   previewMedia: (payload) => ipcRenderer.invoke('preview:media', payload),
@@ -197,6 +199,6 @@ contextBridge.exposeInMainWorld('deskbasket', {
   pasteFromClipboard: (basketId) => ipcRenderer.invoke('basket:paste-clipboard', { basketId }),
   // 行内改名前先把弹窗推到前台（右键菜单关掉后键盘焦点不一定回来）
   popupFocus: () => ipcRenderer.invoke('popup:focus'),
-  // 把筐里的文件作为系统拖拽源拖出去（落点收到的是一份复制）
-  startItemDrag: (target) => ipcRenderer.send('basket:item-drag', { path: target }),
+  // 把文件交给系统拖放，接收方决定如何处理。
+  startItemDrag: (paths, revision) => ipcRenderer.send('basket:item-drag', { paths, revision }),
 });

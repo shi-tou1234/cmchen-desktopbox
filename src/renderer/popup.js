@@ -3,6 +3,8 @@
 const api = window.deskbasket;
 const el = (id) => document.getElementById(id);
 const frame = document.querySelector('.popup-frame');
+const panel = frame.querySelector('.card');
+const header = panel.querySelector('header');
 const popupMotion = createPopupMotion(frame, document.body);
 
 // 头部按钮用线条 SVG（与样稿一致），不用系统 glyph 字形——「⌂↑＋✕」在各字体里粗细对不齐
@@ -11,13 +13,34 @@ for (const [id, path] of Object.entries({
   btnReset: '<path d="M19 12H5m6-6-6 6 6 6"/>',
   btnLayout: '<path d="M4 6h16M4 12h16M4 18h16"/><path stroke-width="4" d="M9 6h.1M15 12h.1M9 18h.1"/>',
   btnUp: '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>',
+  btnHome: '<path d="m3 11 9-8 9 8M5 10v10h5v-6h4v6h5V10"/>',
   btnAdd: '<path d="M12 5v14"/><path d="M5 12h14"/>',
+  btnKeep: '<path d="M7 3h10l-1.5 7 3.5 4v1H5v-1l3.5-4Z"/><path d="M12 15v6"/>',
   btnClose: '<path d="m6 6 12 12"/><path d="M18 6 6 18"/>'
 })) {
   el(id).innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
 }
 
-el('btnFind').append(Object.assign(document.createElement('span'), { textContent: '搜索' }));
+function showKeepOpen(keepOpen) {
+  const pin = el('btnKeep');
+  pin.setAttribute('aria-pressed', String(keepOpen));
+  pin.title = keepOpen ? '已固定，点击恢复自动收起' : '固定窗口，切换应用时保持打开';
+}
+
+el('btnKeep').addEventListener('click', () => {
+  if (presentationId !== null && !closingMotion) void api.togglePopupKeepOpen(presentationId);
+});
+api.onPopupKeepOpen(({ revision, keepOpen }) => {
+  if (revision === presentationId) showKeepOpen(keepOpen);
+});
+
+// 只移动高光层，光标停下后不再绘制。两种布局的标题栏都以窗口中线为中心。
+const glint = el('glint');
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+frame.addEventListener('pointermove', event => {
+  if (event.buttons || !motionEnabled()) return;
+  glint.style.translate = `${(event.clientX - innerWidth / 2) * .8}px 0`;
+});
 
 let view = null;       // 当前视图：{ kind, name, path?, parent?, basketId?, view?, entries, error }
 let homeView = null;   // 初始视图（从筐导航出去后能回来）
@@ -51,6 +74,7 @@ function currentEntries() {
 function applySelection() {
   for (const node of el('grid').children) {
     const on = selection.has(node.dataset.path);
+    if (node.getAttribute('aria-selected') === String(on)) continue;
     node.classList.toggle('selected', on);
     node.setAttribute('aria-selected', on ? 'true' : 'false');   // listbox 的 option 要如实上报选中态（U-2）
   }
@@ -93,6 +117,13 @@ function selectRange(fromIndex, toIndex) {
 // 当前操作的对象：选区 ∩ 现有条目（翻页/删除后选区里的死路径自动不算数）
 function selectedEntries() {
   return currentEntries().filter((entry) => selection.has(entry.path));
+}
+
+// 只有从选区内起拖才带上其余项，保留搜索结果的显示顺序。
+function draggedPaths(entry) {
+  return selection.size > 1 && selection.has(entry.path)
+    ? selectedEntries().map(item => item.path)
+    : [entry.path];
 }
 
 // 键盘光标挪到 index：光标、选区（复用 selectSingle 的高亮）、真实焦点三者一次同步（U-2）
@@ -159,8 +190,8 @@ function layoutStack() {
   const total = currentEntries().length;
   const size = homeView?.iconSize || 48;
   const icon = Math.min(52, Math.max(28, size * .8));
-  const head = el('btnLayout').closest('header');
-  const room = Math.max(60, innerHeight - head.offsetHeight - 32);
+  // 上下留出 14px 外阴影、9px 标题外距和 18px 网格内距。
+  const room = Math.max(60, innerHeight - header.offsetHeight - 42);
   rows = Math.max(1, Math.floor(room / (icon + 9)));
   fan = !searching && (layout === 'fan' || (layout === 'auto' && total > 0 && total <= Math.min(6, rows)));
   const list = searching || layout === 'list';
@@ -174,7 +205,7 @@ function layoutStack() {
   el('results').textContent = total + ' / ' + (view.entries?.length || 0);
   if (!fan) {
     const cols = list ? 1 : layout === 'grid' ? 4 :
-      Math.max(4, Math.floor((innerWidth - 26) / Math.max(68, size + 20)));
+      Math.max(4, Math.floor((innerWidth - 36) / Math.max(68, size + 20)));
     const full = Math.max(1, Math.ceil(total / cols));
     const fit = Math.max(1, Math.floor(room / (Math.min(size, room < 144 ? 32 : 42) + 30)));
     const row = list ? 44 : Math.min(size + 36, Math.floor(room / Math.min(fit, full)));
@@ -203,6 +234,20 @@ stack.addEventListener('wheel', () => {
   if (!closingMotion && document.body.classList.contains('popup-moving')) popupMotion.cancel();
 }, { passive: true });
 window.addEventListener('resize', layoutStack);
+
+// 窗口保留用户设置的高度，短列表上方的透明区让给网页。留 8px 给边缘阴影。
+function panelTop() {
+  return Math.max(0, Math.floor((fan ? header : panel).getBoundingClientRect().top) - 8);
+}
+function syncContentTop() {
+  if (presentationId === null || closingMotion) return;
+  const top = panelTop();
+  if (fan) el('grip').style.setProperty('--fan-top', top + 'px');
+  api.popupContentTop(presentationId, top);
+}
+const contentObserver = new ResizeObserver(syncContentTop);
+for (const node of [frame, panel, header, stack]) contentObserver.observe(node);
+
 function chooseLayout(mode) {
   popupMotion.cancel();
   layout = mode;
@@ -380,10 +425,7 @@ function makeCell(entry, index) {
   }
   cell.append(plate, name);
 
-  // 拖出去 = 把真文件作为系统拖拽源（落点收到一份复制，筐里保留——真要移出用右键
-  // 「移出到桌面」）；拖进来 = 移动进筐。3.9.0 起还有第三种手势：拖在弹窗**内部**挪
-  // 摆放位置（见「弹窗内拖动换位」）；4.0.1 起同一手势的另一半是"拖到文件夹格上 =
-  // 放进那一层"（筐视图、目录视图都有——目录里没有摆放顺序，只有"放进去"）。
+  // 拖出交给接收应用处理，窗口内支持换位、放入子目录。
   // 格子**不挂** HTML5 draggable：原生拖拽手势会把后续指针事件整个吞掉（真机实测），
   // 换位和"探出弹窗才发起 OS 拖拽"都靠指针事件做。
   cell.addEventListener('pointerdown', (event) => armReorderDrag(event, entry, cell));
@@ -475,7 +517,7 @@ async function keepPopupOpen() {
   return api.popupPresent(presentationId).catch(() => false);
 }
 
-let statusHoldUntil = 0;   // 某些提示（如拖出=复制）不想被 2 秒轮询重绘立刻冲掉
+let statusHoldUntil = 0;   // 改名提示保留几秒，避免被轮询刷新冲掉
 function setStatus(text, isError = false) {
   if (!text && Date.now() < statusHoldUntil) return;
   el('status').textContent = text || '';
@@ -647,18 +689,20 @@ function attachRenameEditor(entry, cell) {
 
 // 弹窗开着时，资源管理器那边删掉/改名/加进来的，2 秒内跟上：取一次筐视图，变了就重画。
 // 主进程取视图时会顺手清掉"文件已不在"的登记。只在筐首页且窗口可见时轮询。
+let refreshPending = false;
 setInterval(async () => {
-  if (closingMotion) return;
+  if (closingMotion || refreshPending) return;
   if (!view || view.kind !== 'basket' || view !== homeView) return;
   if (document.querySelector('input.rename-editor')) return;   // 正在改名，别打断
   if (reorderDrag) return;                                     // 正在拖动换位，别把拖着的格子换掉
   if (document.visibilityState !== 'visible') return;          // 窗口藏着就不白问
+  refreshPending = true;
   try {
     const asked = view;                    // 记下这次问的是哪一版视图
     const fresh = await api.basketGet(asked.basketId);
     // 期间弹窗收起或换了内容：
     // 这一拍的结果作废，别再拿它去比对/重画
-    if (closingMotion || view !== asked || !fresh) return;
+    if (closingMotion || view !== asked || !fresh || reorderDrag || stack.querySelector('.rename-editor')) return;
     // 只合并刷新字段，保留当前弹窗身份，旧预览不能套到新顺序上。
     const next = { ...asked, name: fresh.name, entries: fresh.entries, previewIcons: null };
     if (!samePage(asked, next)) {
@@ -667,6 +711,8 @@ setInterval(async () => {
     }
   } catch (_) {
     /* 取不到就这一拍不刷 */
+  } finally {
+    refreshPending = false;
   }
 }, 2000);
 
@@ -707,7 +753,7 @@ function render(navDirection) {
   document.body.classList.toggle('directory', view.kind === 'dir');
   const hasHome = homeView && view !== homeView;
   el('btnHome').style.display = hasHome ? '' : 'none';
-  el('btnHome').textContent = hasHome ? homeView.name : '';
+  el('btnHome').title = hasHome ? '回到「' + homeView.name + '」' : '回到文件夹';
   el('btnUp').disabled = !(view.kind === 'dir' && view.parent);
   el('btnUp').style.display = view.kind === 'dir' ? '' : 'none';
   // 「＋」两个视图都给：筐视图是加东西的菜单，dir 视图里就是"在这里新建文件夹/刷新"
@@ -733,8 +779,8 @@ function updateContents() {
   el('emptyTip').style.display = entries.length ? 'none' : '';
   el('emptyTip').textContent = matches ? '没有匹配的文件或文件夹' :
     view.kind === 'basket'
-      ? '这个筐还是空的：点上面的「＋」添加文件 / 新建文件夹，或者把文件直接拖进来 / 拖到 Dock 的文件夹图标上（文件会移动进筐的文件夹，原来那处不再保留）'
-      : '这个文件夹是空的：把文件直接拖进来，或用上面的「＋」在这一层新建文件夹';
+      ? '拖入文件，或点「＋」添加\n文件会移入此筐，原位置不保留'
+      : '拖入文件，或点「＋」新建文件夹';
   // 条目数是标题旁的灰字（启动器风格）；脚栏只报消息（复制/删除/出错…），不占常驻文案
   setStatus('');
   applySelection();
@@ -964,18 +1010,21 @@ document.addEventListener('keydown', (event) => {
     return;
   }
 
-  if (!view || view.kind !== 'basket') return;
+  if (!view) return;
   const mod = event.ctrlKey || event.metaKey;
+  if (mod && event.key.toLowerCase() === 'a') {
+    event.preventDefault();
+    selection = new Set(currentEntries().map(entry => entry.path));
+    applySelection();
+    return;
+  }
+  if (view.kind !== 'basket') return;
   if (mod && (event.key === 'c' || event.key === 'C')) {
     event.preventDefault();
     copySelection();
   } else if (mod && (event.key === 'v' || event.key === 'V')) {
     event.preventDefault();
     pasteClipboard();
-  } else if (mod && (event.key === 'a' || event.key === 'A')) {
-    event.preventDefault();
-    selection = new Set(currentEntries().map((entry) => entry.path));
-    applySelection();
   } else if (event.key === 'Delete') {
     event.preventDefault();
     trashSelection();
@@ -1003,8 +1052,7 @@ const ghostTarget = { x: 0, y: 0 };  // 影子要去的位置（=光标）
 
 // 减弱动画（#7）与系统「减少动效」：拖拽的全部动效（影子、滑位、落定）一起关
 function motionEnabled() {
-  return !document.body.classList.contains('reduce-motion') &&
-    !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return !document.body.classList.contains('reduce-motion') && !reducedMotion.matches;
 }
 
 // FLIP：记录 mutate 前每格的位置，mutate 后把挪了位的格子用一小段平移补间回原样。
@@ -1038,6 +1086,8 @@ function flipCells(grid, mutate) {
 function liftCell(drag, event) {
   const grid = el('grid');
   const cellRect = drag.cell.getBoundingClientRect();
+  // 少量文件时面板上方有大片透明区，拖到那里的网页也应交给系统接管。
+  drag.top = panelTop();
   if (drag.canReorder) {
     const placeholder = document.createElement('div');
     placeholder.className = 'drag-placeholder';
@@ -1052,6 +1102,8 @@ function liftCell(drag, event) {
   const nameEl = drag.cell.querySelector('.name');
   const ghost = document.createElement('div');
   ghost.className = 'drag-ghost';
+  drag.paths = draggedPaths(drag.entry);
+  if (drag.paths.length > 1) ghost.dataset.count = drag.paths.length;
   ghost.style.width = cellRect.width + 'px';   // 跟随弹性列宽，别固定 94
   const card = document.createElement('div');
   card.className = 'drag-ghost-card';
@@ -1240,19 +1292,14 @@ function reorderDragMove(event) {
   ghostTarget.x = event.clientX;
   ghostTarget.y = event.clientY;
   if (!motionEnabled() && drag.placeGhost) drag.placeGhost();   // 无动画：影子钉在光标上
-  // 探出弹窗客户区 = 用户要拖出去：换位作废，OS 拖拽从当前光标位置接手
+  // 越过可见面板即交给系统拖拽，不必继续拖到原生窗口边缘。
   if (
-    event.clientX < 0 || event.clientY < 0 ||
-    event.clientX >= window.innerWidth || event.clientY >= window.innerHeight
+    event.clientX < 0 || event.clientY < drag.top ||
+    event.clientX >= innerWidth || event.clientY >= innerHeight
   ) {
     drag.handedOff = true;
     clearReorderDrag();          // 占位框归位、影子退场（OS 拖拽自己的影子马上顶上）
-    api.startItemDrag(drag.entry.path);
-    // 没有原生成功回执，不删除源文件；取消或失败同样安全。
-    // （目录视图的载荷没有 basketId，传 null：主进程那边只当"这个筐没登记过"处理。）
-    api.dragOutItem(view.basketId || null, drag.entry.path);
-    setStatus('拖出按复制处理，原件保留。需要移动请用右键「移出到桌面」。');
-    statusHoldUntil = Date.now() + 6000;
+    api.startItemDrag(drag.paths, presentationId);
     return;
   }
   const grid = el('grid');
@@ -1380,10 +1427,7 @@ async function reorderDragEnd(event) {
 async function dropIntoFolder(target, sourceEntry) {
   if (!target || !target.path || !view) return;
   const targetPath = target.path;
-  const picked = selection.has(sourceEntry.path) && selection.size > 1
-    ? currentEntries().filter((item) => selection.has(item.path)).map((item) => item.path)
-    : [sourceEntry.path];
-  const paths = picked.filter((item) => !isUnder(targetPath, item));
+  const paths = draggedPaths(sourceEntry).filter(item => !isUnder(targetPath, item));
   if (!paths.length) {
     setStatus('不能放进它自己里面', true);
     return;
@@ -1535,7 +1579,7 @@ el('grid').addEventListener('contextmenu', (event) => {
 
 // 点击弹窗本身保持主进程的聚焦状态（失焦自动关的定时器会被取消）
 document.addEventListener('mousedown', () => {
-  keepPopupOpen();
+  if (el('btnKeep').getAttribute('aria-pressed') !== 'true') keepPopupOpen();
 });
 
 // ---------------------------------------------------------------- 拖角调尺寸（#3）
@@ -1612,6 +1656,8 @@ async function showPayload(payload) {
   const reverse = Boolean(reuse && view && closingMotion);
   cachedPage = null;
   presentationId = payload.presentationId;
+  showKeepOpen(payload.keepOpen);
+  glint.style.translate = '';
   sourceKey = payload.sourceKey;
   if (!reverse) setSearch(false);
   layout = localStorage.getItem('basket-layout:' + sourceKey) || 'auto';
@@ -1650,6 +1696,7 @@ async function showPayload(payload) {
   }
   const animate = motionEnabled();
   popupMotion.prepare(animate, !reverse);
+  syncContentTop();
   const present = api.popupPresent(payload.presentationId).catch(() => false);
   // 窗口已经在屏幕上时立即折返，不等下一次 IPC 往返。
   if (reverse) void popupMotion.open(animate);

@@ -1,6 +1,6 @@
 name: release
 
-# 推 v* 标签时，只在 Windows 上构建并发布 Release。
+# 推 v* 标签时在 Windows 上构建，将全部附件放入同一份 Release 草稿。
 # 产物：NSIS 安装程序 DeskBasket-Setup-*.exe（装当前用户目录，覆盖升级不动筐数据）。
 # 桌面层、系统图标、注册表自启、原生状态助手都依赖 Windows API，故不再出 mac/Linux 包。
 on:
@@ -21,19 +21,24 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm test
-      # helper 只打进 Windows 包（见 package.json：win.extraResources）。
-      # predist/prepack 只在 npm run dist / npm pack 时触发，这里直接调 electron-builder，
-      # 所以显式编译一次，保证 C# 源码改动后发布包带的是新编译的 helper。
-      - name: 编译 Windows 原生 helper
-        run: npm run build:native
-      - name: 校验 helper 产物存在且非空
+      # 与本地共用 predist 编译原生助手。先构建完再统一上传，避免并发创建重复草稿。
+      - run: npm run dist
+      - name: 校验版本、原生助手与安装包
         shell: pwsh
         run: |
-          $exe = 'native/DeskBasketState.exe'
-          $item = Get-Item -LiteralPath $exe -ErrorAction Stop
-          if ($item.Length -le 0) { throw "helper 为空：$exe" }
-          Write-Host "helper OK：$exe ($($item.Length) bytes)"
-      # 推 tag 时 --publish always 会创建/补充同名的 draft release
-      - run: npx electron-builder --publish always
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw '标签和 package.json 版本不一致' }
+          $exe = "dist/DeskBasket-Setup-$version.exe"
+          foreach ($file in @($exe, "$exe.blockmap", 'dist/latest.yml', 'dist/win-unpacked/resources/native/DeskBasketState.exe')) {
+            if ((Get-Item -LiteralPath $file -ErrorAction Stop).Length -le 0) { throw "空文件 $file" }
+          }
+          $hash = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $exe -Algorithm SHA512).Hash))
+          if ("sha512: $hash" -notin (Get-Content dist/latest.yml)) { throw '安装包与更新清单不匹配' }
+      - name: 创建包含完整附件的草稿
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $exe = "dist/DeskBasket-Setup-$($tag.Substring(1)).exe"
+          gh release create $tag --verify-tag --draft --title "DeskBasket $tag" --generate-notes $exe "$exe.blockmap" dist/latest.yml

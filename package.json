@@ -1,8 +1,9 @@
 {
   "name": "deskbasket",
   "productName": "DeskBasket",
-  "version": "1.7.6",
-  "description": "桌面磨砂文件筐 ＋ 底部 Dock ＋ 实时天气（Electron 版，与 token 监测同架构）",
+  "version": "1.8.0",
+  "description": "Windows 桌面文件筐、底部 Dock 与实时天气",
+  "author": "cmchen",
   "main": "src/main/main.js",
   "private": true,
   "scripts": {

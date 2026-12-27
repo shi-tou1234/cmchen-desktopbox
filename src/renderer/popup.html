@@ -14,36 +14,71 @@
     --cell-radius: 17px;
     --panel-accent: var(--basket-accent, light-dark(#1765ac, #9bd4ff));
     --panel-bg-solid: light-dark(#f4f6fa, #242832);
-    --panel-edge: light-dark(#19203228, #ffffff38);
-    --panel-gloss: light-dark(#ffffffef, #ffffff38);
-    --wash: light-dark(#14274810, #ffffff14);
-    --wash-strong: light-dark(#14274820, #ffffff26);
-    --dim-fg: light-dark(#465166, #d0d6e0);
-    --surface: var(--panel-bg-solid);
-    --rim: inset 0 0 0 1px var(--panel-edge), inset 0 1px var(--panel-gloss);
-    --lift: 0 3px 10px #07102224, 0 1px 3px #07102220;
+    --panel-edge: light-dark(#22314b29, #ffffff38);
+    --panel-gloss: light-dark(#fff, #ffffff96);
+    --wash: #ffffff29;
+    --wash-strong: light-dark(#19325124, #ffffff32);
+    --dim-fg: light-dark(#1b273b, #f4f8ff);
+    --surface: light-dark(#ffffff14, #0611251f);
+    --halo: light-dark(#fffe, #020713da);
+    --rim: inset 0 1px 0 var(--panel-gloss), inset 0 -1px 0 #ffffff59,
+           inset 0 0 3px 1px #ffffff2e, inset 0 0 0 1px #ffffff2b;
+    --lift: 0 0 0 1px #16213626, 0 2px 4px #0710221f, 0 5px 11px #0c18351f;
   }
   body {
+    /* 反光只贴着边缘，中心保留桌面的颜色和细节。 */
+    --lens: radial-gradient(75% 14px at 15% 0, #ffffff4a, transparent),
+            radial-gradient(60% 9px at 90% 100%, #ffffff29, transparent),
+            var(--surface);
     font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
-    text-shadow: none;
+    color: light-dark(#101927, #fff);
+    text-shadow: 0 0 2px var(--halo), 0 1px 4px var(--halo);
   }
-  body.glass { --surface: light-dark(#f7f9ffdb, #252933cf); }
+  body.glass { --surface: light-dark(#ffffff2b, #06112538); }
+  @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+    body, body.glass { --surface: var(--panel-bg-solid); --lens: var(--surface); --halo: transparent; }
+  }
   .card {
     position: absolute;
-    inset: 0;
+    inset: 5px 6px 9px;
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    border-radius: 28px;
-    background: radial-gradient(100% 75% at 5% 0, #b5d9ff19, transparent),
-                linear-gradient(150deg, #ffffff12, transparent 58%), var(--surface);
-    box-shadow: var(--rim);
-  }
-  body:not(.fan,.searching) .card { top: auto; max-height: 100%; min-height: min(200px, 100%); }
-  .fan .card { background: none; box-shadow: none; border-radius: 0; justify-content: end; }
-  .fan .card-head, .fan .name, .fan .empty-tip, .fan .rename-editor, .fan .popup-status:not(:empty) {
-    background: linear-gradient(165deg, #ffffff18, transparent 72%), var(--surface);
+    border-radius: 30px;
+    background: var(--lens);
     box-shadow: var(--rim), var(--lift);
+  }
+  body:not(.fan,.searching) .card { top: auto; max-height: calc(100% - 14px); min-height: min(200px, 100% - 14px); }
+  .fan .card { inset: 0; background: none; box-shadow: none; border-radius: 0; justify-content: end; }
+  .fan .card-head, .fan .name, .fan .empty-tip, .fan .rename-editor, .fan .popup-status:not(:empty) {
+    background: var(--lens);
+    box-shadow: var(--rim), var(--lift);
+  }
+  /* 高光沿曲面边缘变细，文件区使用同一整张底色。 */
+  body:not(.fan) .card::after, .fan .card-head::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    padding: 1.5px;
+    border-radius: inherit;
+    background: linear-gradient(145deg, #fff, transparent 30%, #ffffff18 58%, #ffffffc9 86%, transparent);
+    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+    pointer-events: none;
+  }
+  #glint {
+    position: absolute;
+    top: 0;
+    left: calc(50% - 110px);
+    width: 220px;
+    height: 65px;
+    pointer-events: none;
+    opacity: 0;
+    background: radial-gradient(ellipse 50% 100% at 50% 0, #ffffffc2, transparent) top / 100% 4px no-repeat,
+                radial-gradient(ellipse 50% 65% at 50% 0, #ffffff36, transparent);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    body:not(.reduce-motion) #glint { transition: opacity 180ms ease, translate 110ms ease-out; }
+    body:not(.reduce-motion,.popup-moving) .card:hover #glint { opacity: 1; }
   }
 
   .popup-frame {
@@ -75,28 +110,28 @@
     align-items: center;
     max-width: calc(100% - 24px);
     width: calc(100% - 24px);
-    gap: 10px;
-    padding: 5px 6px 5px 14px;
-    margin: 10px 0 3px;
-    border-radius: 24px;
+    gap: 8px;
+    padding: 5px 2px 5px 10px;
+    margin: 8px 0 1px;
+    border-radius: 26px;
     flex: none;
-    z-index: 1;
   }
-  .fan .card-head { width: fit-content; gap: 18px; }
-  .head-texts { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-  .head-title, #btnHome { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-  .head-title { font-weight: 600; font-size: 16px; }
+  .fan .card-head { width: fit-content; gap: 20px; padding: 6px 7px 6px 19px; position: relative; overflow: hidden; }
+  .head-texts { display: flex; align-items: center; gap: 9px; min-width: 0; position: relative; }
+  .head-title { font-weight: 600; font-size: 16px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
   .head-count { font-variant-numeric: tabular-nums; font-size: 12px; white-space: nowrap; color: var(--dim-fg); }
+  #count:not(:empty) { border-radius: 12px; background: var(--wash-strong); padding: 1px 7px; }
   .search-bar {
     display: none;
+    position: relative;
     min-width: 0;
     flex: 1;
     align-items: center;
     gap: 8px;
     border-radius: 18px;
     padding: 0 6px 0 12px;
-    background: var(--wash);
-    box-shadow: inset 0 0 0 1px var(--panel-edge);
+    background: light-dark(#ffffff52, #060b1745);
+    box-shadow: inset 0 1px 3px #11182721, 0 1px #ffffff45;
   }
   .search-bar:focus-within { box-shadow: inset 0 0 0 1px var(--panel-accent); }
   .search-bar input {
@@ -109,15 +144,17 @@
     background: none;
     font: inherit;
     color: inherit;
+    text-shadow: inherit;
   }
   .search-bar input::placeholder { color: var(--dim-fg); }
   .searching .search-bar { display: flex; }
   .searching .card-head { padding-left: 4px; }
-  .searching .head-texts, .searching .hbtn-group > :not(#btnClose) { display: none !important; }
+  .searching .head-texts, .searching .hbtn-group > :not(#btnKeep,#btnClose) { display: none !important; }
   .hbtn-group {
     display: flex;
+    position: relative;
     align-items: center;
-    gap: 2px;
+    gap: 3px;
     margin-left: auto;
     flex: none;
   }
@@ -125,33 +162,42 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    height: 32px;
-    min-width: 32px;
+    height: 34px;
+    min-width: 34px;
     border: none;
-    border-radius: 16px;
+    border-radius: 50%;
     padding: 0;
     background: transparent;
     color: inherit;
     font: inherit;
     cursor: pointer;
   }
-  #btnFind { gap: 6px; padding: 0 12px; background: var(--wash); color: var(--dim-fg); font-size: 12px; }
-  #btnFind:hover { background: var(--wash-strong); color: inherit; }
-  .fan #btnFind, .directory #btnFind { background: transparent; padding: 0; }
-  .fan #btnFind span, .directory #btnFind span { display: none; }
-  .hbtn svg { width: 17px; height: 17px; }
+  .hbtn svg { width: 18px; height: 18px; filter: drop-shadow(0 0 1.5px var(--halo)); }
+  .hbtn.close { background: var(--wash-strong); margin-left: 4px; }
+  #btnKeep svg { rotate: 32deg; }
+  #btnKeep[aria-pressed=true] { color: light-dark(#004ea7, #a3dcff); background: light-dark(#1a82f526, #1473d755); }
+  #btnKeep[aria-pressed=true] svg { rotate: 0deg; fill: currentColor; }
+  #btnKeep[aria-pressed=true]:hover { background: #398eff45; }
+  @media (prefers-reduced-motion: no-preference) {
+    body:not(.reduce-motion) .hbtn { transition: scale 160ms ease-out, background-color 120ms; }
+    body:not(.reduce-motion) #btnKeep svg { transition: rotate 240ms cubic-bezier(.2,1.6,.4,1); }
+    body:not(.reduce-motion) .hbtn:active { scale: .9; }
+  }
   .hbtn:hover { background: var(--wash-strong); }
   .hbtn:active { background: var(--wash); }
   .hbtn:disabled { opacity: .4; cursor: default; }
   .hbtn.close:hover { background: #d9404e; color: white; }
-  #btnHome { display: block; max-width: 18vw; padding: 0 7px; }
-  @media (max-width: 350px) {
+  @media (max-width: 400px) {
     .head-count { display: none; }
-    .card-head, .fan .card-head { gap: 4px; }
+    .card-head, .fan .card-head { gap: 4px; padding-inline: 12px 6px; max-width: calc(100% - 8px); }
+    .hbtn-group { gap: 0; }
     .hbtn { height: 28px; min-width: 28px; }
-    #btnHome { max-width: 36px; }
-    #btnFind { padding: 0; background: none; }
-    #btnFind span { display: none; }
+    .head-title { font-size: 14px; }
+  }
+  @media (max-width: 310px) {
+    body:not(.searching) .card-head { flex-direction: column; padding: 4px 8px 6px; }
+    .head-texts { max-width: 100%; }
+    body:not(.searching) .hbtn-group { margin: 0; }
   }
 
   /* ---------------------------------------------------------------- 网格 */
@@ -190,6 +236,10 @@
     transition: background 120ms ease, transform 120ms ease;
   }
   .popup-grid .cell:hover { background: var(--wash); }
+  @media (prefers-reduced-motion: no-preference) {
+    body:not(.fan,.reduce-motion,.popup-moving) .plate { transition: scale 180ms cubic-bezier(.2,1.6,.4,1); }
+    body:not(.fan,.reduce-motion,.popup-moving) .cell:hover .plate { scale: 1.065; }
+  }
   .popup-grid .cell.selected {
     background: color-mix(in srgb, var(--panel-accent) 15%, transparent);
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--panel-accent) 42%, transparent);
@@ -250,6 +300,9 @@
   .list .popup-grid .cell .name, .list .rename-editor { text-align: left; font-size: 13px; }
   .list .cell .pin-badge { right: 10px; top: 50%; translate: 0 -50%; }
   .list .popup-grid, .popup-grid:empty { flex-grow: 1; }
+  .list .popup-grid {
+    mask-image: linear-gradient(transparent, #000 10px, #000 calc(100% - 20px), transparent);
+  }
   .list .cell .rename-editor { min-width: 0; }
   /* 扇形只在图标和名称上响应点击。 */
   .fan .popup-grid {
@@ -314,10 +367,10 @@
     outline: none;
     box-shadow: none;
   }
-  .fan .cell:hover .name { background-color: var(--panel-bg-solid); }
+  .fan .cell:hover .name { background-color: color-mix(in srgb, var(--panel-bg-solid) 18%, var(--surface)); }
   .fan .cell:is(.selected,.drop-into,:focus-visible) .name {
     outline: 2px solid var(--panel-accent);
-    background-color: color-mix(in srgb, var(--panel-accent) 22%, var(--panel-bg-solid));
+    background-color: color-mix(in srgb, var(--panel-accent) 24%, var(--surface));
   }
   .fan .cell:hover .plate { scale: 1.09; }
   @media (prefers-reduced-motion: no-preference) {
@@ -350,7 +403,7 @@
   .popup-status {
     min-height: 26px;
     padding: 5px 9px;
-    border-radius: 7px;
+    border-radius: 16px;
     background: var(--panel-bg-solid);
     box-shadow: inset 0 0 0 1px var(--panel-edge);
     color: var(--dim-fg);
@@ -372,8 +425,9 @@
     justify-content: center;
     text-align: center;
     line-height: 1.7;
-    color: var(--text-faint);
-    font-size: 12px;
+    color: var(--dim-fg);
+    font-size: 13px;
+    white-space: pre-line;
     pointer-events: none;
   }
 
@@ -385,11 +439,11 @@
     width: 16px;
     height: 16px;
     cursor: nesw-resize;
-    opacity: 0.3;
+    opacity: 0;
     touch-action: none;
   }
-  .fan .resize-grip { opacity: .22; }
-  .fan:has(.card-head:hover) .resize-grip { opacity: .4; }
+  .fan .resize-grip { top: calc(var(--fan-top, 0px) + 8px); }
+  .card:has(.card-head:hover) .resize-grip { opacity: .35; }
   body .resize-grip:hover { opacity: .95; }
   .resize-grip::before {
     content: '';
@@ -445,6 +499,21 @@
     pointer-events: none;
     will-change: transform;
   }
+  .drag-ghost[data-count]::after {
+    content: attr(data-count);
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    min-width: 20px;
+    padding: 0 5px;
+    border-radius: 12px;
+    background: #1267d3;
+    color: #fff;
+    text-align: center;
+    font: 600 12px/20px "Segoe UI", sans-serif;
+    text-shadow: none;
+    box-shadow: 0 0 0 1px #ffffffab, 0 2px 6px #0003;
+  }
   .drag-ghost-card {
     display: flex;
     flex-direction: column;
@@ -494,13 +563,14 @@
     .cell.just-dropped,
     .popup-grid .cell { animation: none; transition: none; }
   }
-.pin-badge { position:absolute; top:3px; right:6px; color:#edbb4a; font-size:13px; pointer-events:none; }
+.pin-badge { position:absolute; top:3px; right:6px; color:#edbb4a; font-size:13px; pointer-events:none; filter:drop-shadow(0 1px 1px #32210c59); }
 </style>
 </head>
 <body class="collapsed" data-kind="basket">
   <div class="popup-frame">
     <section class="card">
       <header class="card-head">
+        <span id="glint" aria-hidden="true"></span>
         <span class="head-texts">
           <span class="head-title" id="title"></span>
           <span class="head-count" id="count" title="文件数量"></span>
@@ -516,7 +586,8 @@
           <button class="hbtn" id="btnFind" title="搜索当前文件夹 (Ctrl+F)"></button>
           <button class="hbtn" id="btnLayout" aria-haspopup="menu"></button>
           <button class="hbtn" id="btnAdd" title="往这个筐里添加文件（可多选；也可以直接把文件拖进窗口，或拖到 Dock 的文件夹图标上）">＋</button>
-          <button class="hbtn close" id="btnClose" title="关闭">✕</button>
+          <button class="hbtn" id="btnKeep" aria-pressed="true" aria-label="固定窗口"></button>
+          <button class="hbtn close" id="btnClose" title="关闭 (Esc)">✕</button>
         </span>
       </header>
       <div class="popup-grid" id="grid" role="listbox" aria-multiselectable="true" aria-label="文件列表"></div>
