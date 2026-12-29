@@ -24,9 +24,9 @@ const DEFAULTS = {
   low_memory: true,
   focus_manual: false,
   focus_fullscreen: true,
-  music_viz: true,            // 音乐律动：屏幕底部一条随系统外放音量跳动的频谱条（QQ音乐/网易云/网页播放器都算）
+  music_viz: true,            // 音乐律动：Dock 图标行正上方随系统外放逐频段跳动的频谱（QQ音乐/网易云/网页播放器都算）
   // 频谱外形/配色（设置面板里可改）：
-  //   viz_style   bars=柱状（默认）／mirror=上下对称柱／wave=连贯波形
+  //   viz_style   bars=柱状（默认）／mirror=上下对称柱／dots=点阵／blocks=电平块／line=曲线
   //   viz_theme   配色方案，见 VIZ_THEMES
   //   viz_width   宽度档位：narrow / medium / wide
   //   viz_reflect 柱子下方要不要倒影

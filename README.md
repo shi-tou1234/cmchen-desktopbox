@@ -103,19 +103,25 @@ npm run dev      # 带开发者工具启动
 ```
 src/main/        主进程：窗口编排、IPC、Dock 位置与收放、文件搬运管线、图标抽取
   main.js          窗口编排 / Dock 收放 / 筐与文件 / 托盘 / IPC / 生命周期
-  viz.js           音乐律动：绘制窗 + 抓取窗 + FFT 中转 + 诊断日志（1.6.0 拆出）
-  preview.js       QuickLook 预览：开窗 / 读文件 / 是否开着
   windows.js       所有 BrowserWindow 的创建参数（材质、透明、层级、默认尺寸）
-  dockmodel.js     Dock 纯几何（布局、放大余量、落点）· store.js 设置读写与归一化
-  baskets.js / basketfiles.js   筐模型、文件搬运（均为纯逻辑）
-  windowLayer.js / zorder.js                  桌面层摆放、置顶
-src/renderer/    渲染层：dock / popup / preview / settings / menu / 天气卡
+  windowLayer.js / zorder.js / windowFrame.js / windowBehavior.js   桌面层摆放、置顶、去 DWM 边框、行为模式
+  dockmodel.js / dockStartup.js   Dock 纯几何（布局、放大余量、落点）/ 启动首帧门禁
+  store.js / theme.js / autostart.js   设置读写与归一化 / 深浅色判定 / 开机自启
+  baskets.js / basketfiles.js / filebrowse.js   筐模型、文件搬运、目录列举（均为纯逻辑）
+  folderskins.js / recyclebin.js / specials.js / shellIcons.js   文件夹外观 / 回收站 / 系统图标 / 图标抽取
+  popupPresentation.js / mouseState.js / platform.js   弹窗呈现版本 / 鼠标状态 / 平台与原生助手
+  viz.js / preview.js / weather.js   音乐律动 / QuickLook 预览 / 天气取数（工厂注入依赖）
+  preload.js       IPC 桥（contextBridge）
+src/renderer/    渲染层：dock / popup / preview / settings / menu / rename / 天气卡 / 频谱
+  dock.js / popup.js / popupMotion.js / menu-view.js / rename.js / weathercard.js
+                   Dock 交互 / 文件筐弹窗与可反向动画 / 右键菜单 / 行内改名 / 天气悬浮卡
+  settings.js      设置面板
   viz.js           频谱主循环（平滑、重拍、淡入淡出）
   viz-theme.js     五套配色 + 深浅色适配
-  viz-painters.js  四种画法：柱状 / 点阵 / 电平块 / 曲线
+  viz-painters.js  五种画法：柱状 / 对称柱 / 点阵 / 电平块 / 曲线
   viz-capture.js   系统音频环回 → FFT → 按频率分组
-tests/           纯逻辑单测和 Electron 集成测试
-scripts/         一键启动器、应用图标生成、桌面只读取证脚本
+tests/           纯逻辑单测（234 项）和 Electron 集成测试
+scripts/         一键启动器、原生助手编译、应用图标生成、桌面只读取证脚本
 docs/            架构说明（docs/ARCHITECTURE.md）
 ```
 
